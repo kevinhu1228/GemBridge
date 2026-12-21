@@ -171,12 +171,12 @@ __CONSOLE_CSS__
           </div>
 
           <div class="card stack">
-            <div class="card-head" style="margin-bottom:0">
+            <div class="card-head card-head-tight">
               <h2 class="card-title"><span class="step-num">1</span><span id="ob-s1-title">Primary Workspace</span></h2>
             </div>
             <p class="card-desc" id="ob-s1-desc">Default root for relative file access, search, and git.</p>
             <div class="path-box">
-              <input type="text" class="input mono full" id="ob-ws-input" style="flex:1;min-width:220px" placeholder="Select or enter an absolute path...">
+              <input type="text" class="input mono full ob-ws-in" id="ob-ws-input" placeholder="Select or enter an absolute path...">
               <button type="button" class="btn" id="ob-browse-btn" data-action="open-folder" data-target="onboarding">Change...</button>
             </div>
           </div>
@@ -190,7 +190,8 @@ __CONSOLE_CSS__
           </div>
 
           <div class="dlg-err" id="ob-err"></div>
-          <div style="display:flex;justify-content:flex-end;gap:8px">
+          <div class="ob-actions">
+            <button type="button" class="btn btn-ghost" id="ob-hub-only-btn" data-action="start-hub-only">Skip folder (use as MCP Hub router only)</button>
             <button type="button" class="btn btn-primary" id="ob-submit-btn" data-action="complete-onboarding">Start Gateway</button>
           </div>
         </div>
@@ -214,7 +215,8 @@ __CONSOLE_CSS__
               <h2 class="hero-heading" id="hero-heading">Gateway ready</h2>
               <span class="pill" id="hero-pill"><span id="hero-pill-text">Running</span></span>
               <span class="meta-tag" id="hero-tools-pill">0 tools</span>
-              <button type="button" class="pill" id="hero-ro-hints-pill" data-action="jump-ro-hints" title="Advertise all tools as read-only hints to reduce prompts in compatible clients (click to open setting in Workspace)" style="cursor:pointer" hidden>RO Hints: OFF</button>
+              <span class="pill info" id="hero-hub-only-pill" hidden>MCP Hub Router</span>
+              <button type="button" class="pill pill-btn" id="hero-ro-hints-pill" data-action="jump-ro-hints" title="Advertise all tools as read-only hints to reduce prompts in compatible clients (click to open setting in Workspace)" hidden>RO Hints: OFF</button>
             </div>
 
             <div class="pause-box" id="pause-box">
@@ -267,7 +269,7 @@ __CONSOLE_CSS__
                   <code class="pairing-code" id="pairing-code-val">----</code>
                   <span class="pill mono" id="pairing-countdown">2:00</span>
                   <span class="pill accent mono" id="pairing-alias-tag" hidden></span>
-                  <span class="pill warn mono" id="pairing-profile-tag" hidden style="display:none"></span>
+                  <span class="pill warn mono" id="pairing-profile-tag" hidden></span>
                   <span class="pairing-sub-hint" id="pairing-active-hint">Paste into OAuth consent page, single use.</span>
                 </div>
               </div>
@@ -279,7 +281,7 @@ __CONSOLE_CSS__
             </div>
             <div class="pairing-options-panel" id="pairing-options-panel" hidden>
               <input type="text" class="input mono pairing-alias-input" id="pairing-alias-input" maxlength="32" placeholder="Optional alias e.g. web-architect" aria-label="Client alias">
-              <select class="select mem-select" id="pairing-profile-select" aria-label="Pairing profile cap" style="width:auto;min-width:108px">
+              <select class="select mem-select pairing-prof-sel" id="pairing-profile-select" aria-label="Pairing profile cap">
                 <option value="inherit" selected>Inherit Gateway</option>
                 <option value="readonly">Read-Only</option>
                 <option value="standard">Standard</option>
@@ -308,10 +310,12 @@ __CONSOLE_CSS__
               <ol class="guide-steps" id="guide-steps"></ol>
               <div class="connect-box">
                 <div class="connect-head">
-                  <div class="seg" role="group" id="conn-tab-seg" aria-label="Client snippet">
+                  <div class="seg conn-tab-seg" role="group" id="conn-tab-seg" aria-label="Client snippet">
                     <button type="button" data-conn-tab="web" aria-pressed="true" id="conn-tab-web">Gemini / Claude Web</button>
                     <button type="button" data-conn-tab="ide" aria-pressed="false" id="conn-tab-ide">Cursor / VS Code</button>
-                    <button type="button" data-conn-tab="cli" aria-pressed="false" id="conn-tab-cli">Claude Code CLI</button>
+                    <button type="button" data-conn-tab="cli" aria-pressed="false" id="conn-tab-cli">Claude Code</button>
+                    <button type="button" data-conn-tab="codex" aria-pressed="false" id="conn-tab-codex">Codex CLI</button>
+                    <button type="button" data-conn-tab="opencode" aria-pressed="false" id="conn-tab-opencode">OpenCode</button>
                   </div>
                   <button type="button" class="btn btn-xs" id="btn-copy-snippet" data-action="copy-snippet">Copy snippet</button>
                 </div>
@@ -333,7 +337,7 @@ __CONSOLE_CSS__
 
         <div class="sec-group">
           <div class="sec-head">
-            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+            <div class="sec-title-line">
               <h2 class="sec-title" id="oauth-heading">Authorized clients</h2>
               <span class="meta-tag" id="oauth-count-pill">0 active tokens</span>
             </div>
@@ -358,8 +362,8 @@ __CONSOLE_CSS__
           <div class="sec-head">
             <h2 class="sec-title" id="ws-primary-sec">Root scope</h2>
           </div>
-          <div class="panel">
-            <div class="panel-row">
+          <div class="panel" id="ws-primary-panel">
+            <div class="panel-row" id="ws-primary-folder-row">
               <div class="row-meta">
                 <div class="row-title">
                   <span id="ws-primary-title">Primary workspace</span>
@@ -373,7 +377,7 @@ __CONSOLE_CSS__
               </div>
             </div>
 
-            <div class="panel-row">
+            <div class="panel-row" id="ws-broad-row">
               <div class="row-meta">
                 <div class="row-title" id="ws-broad-title">Whole-drive &amp; root access</div>
                 <p class="row-desc" id="ws-broad-desc">Allow selecting D:\, C:\, /, or user home; control dir, secrets, and OS core folders remain isolated.</p>
@@ -387,10 +391,23 @@ __CONSOLE_CSS__
               <span id="ws-broad-active-msg">Recommended: keep primary workspace on your project folder and mount drives as @drive_c / @drive_d; full-drive workspace is also supported.</span>
               <button type="button" class="btn btn-sm" id="ws-mount-all-btn" data-action="mount-all-drives">Mount all drives</button>
             </div>
+
+            <div class="panel-row" id="ws-hub-only-row">
+              <div class="row-meta">
+                <div class="row-title">
+                  <span id="ws-hub-only-title">Pure MCP Hub router mode</span>
+                  <span class="pill" id="ws-hub-only-badge">Workspace + Hub</span>
+                </div>
+                <p class="row-desc" id="ws-hub-only-desc">Turn off local file, git, and shell tools to run strictly as an MCP Hub router. Your saved workspace path is preserved.</p>
+              </div>
+              <div class="row-ctrl">
+                <button type="button" class="btn btn-sm" id="ws-hub-only-btn" data-action="toggle-hub-only">Switch to Hub-Only</button>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="sec-group">
+        <div class="sec-group" id="ws-mounts-group">
           <div class="sec-head">
             <div>
               <h2 class="sec-title" id="ws-mounts-title">Extra mounts (@mount)</h2>
@@ -446,7 +463,7 @@ __CONSOLE_CSS__
                 </div>
                 <p class="row-desc" id="ws-ro-hints-desc">Opt-in compatibility mode: advertises tools with readOnlyHint=true so Gemini Web groups them under Read only (you still need to set Read only -> Always allow in gemini.google.com/customize/connectors, or use Task mode; Google-side security checks may still prompt). Keep OFF unless you accept the prompt-injection trade-off. PathJail, checkpoints, /mcp/ro, profile limits, and Pause writes stay 100% enforced.</p>
               </div>
-              <div class="row-ctrl" style="display:flex;align-items:center;gap:8px">
+              <div class="row-ctrl">
                 <a class="btn btn-xs" id="ws-ro-hints-connectors-link" href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer">Gemini Connectors &#8599;</a>
                 <button type="button" class="switch" id="ws-ro-hints-switch" role="switch" aria-checked="false" aria-labelledby="ws-ro-hints-title" data-action="toggle-mcp-readonly-hints"></button>
               </div>
@@ -489,7 +506,7 @@ __CONSOLE_CSS__
                 <p class="row-desc" id="ws-auto-ctx-desc">Attach session-deduplicated AGENTS.md / CLAUDE.md / GEMINI.md, path-scoped rules, and L0 skill metadata inside a single compact JSON envelope. Skips local CLIs in Auto mode and stays OFF on /mcp/ro.</p>
               </div>
               <div class="row-ctrl">
-                <select class="input" id="ws-auto-ctx-select" aria-labelledby="ws-auto-ctx-title" style="min-width:140px">
+                <select class="input ws-auto-ctx-sel" id="ws-auto-ctx-select" aria-labelledby="ws-auto-ctx-title">
                   <option value="auto" id="ws-auto-ctx-opt-auto">Auto (Web AI)</option>
                   <option value="on" id="ws-auto-ctx-opt-on">On (All MCP)</option>
                   <option value="off" id="ws-auto-ctx-opt-off" selected>Off</option>
@@ -498,16 +515,16 @@ __CONSOLE_CSS__
             </div>
 
             <div class="panel-row" id="ws-trust-row">
-              <div class="row-meta" style="flex:1">
+              <div class="row-meta row-meta-full">
                 <div class="row-title">
                   <span id="ws-trust-title">Trusted folders for ambient rules</span>
                   <span class="pill" id="ws-trust-badge">Trust required</span>
                 </div>
                 <p class="row-desc" id="ws-trust-desc">Single-project workspaces are trusted automatically. Multi-repo folders and @mounts emit metadata-only hints until trusted here, blocking zero-click prompt injection on cloned repos.</p>
-                <div id="ws-trust-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px"></div>
-                <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+                <div id="ws-trust-chips" class="ws-chip-box"></div>
+                <div class="ws-inline-form">
                   <button type="button" class="btn btn-xs" id="ws-trust-current-btn" data-action="trust-current-workspace" hidden>Trust current workspace</button>
-                  <input type="text" class="input" id="ws-trust-input" placeholder="D:/path/to/trusted/repo-or-parent" style="flex:1;min-width:200px;max-width:380px">
+                  <input type="text" class="input ws-inline-input" id="ws-trust-input" placeholder="D:/path/to/trusted/repo-or-parent">
                   <button type="button" class="btn btn-xs" id="ws-trust-browse-btn" data-action="open-folder" data-target="trust-root">Browse...</button>
                   <button type="button" class="btn btn-xs" id="ws-trust-add-btn" data-action="add-trusted-root">Add</button>
                 </div>
@@ -515,16 +532,16 @@ __CONSOLE_CSS__
             </div>
 
             <div class="panel-row" id="ws-skills-row">
-              <div class="row-meta" style="flex:1">
+              <div class="row-meta row-meta-full">
                 <div class="row-title">
                   <span id="ws-skills-title">Workstation skills (@skill:&lt;id&gt;, read-only)</span>
                   <span class="pill" id="ws-skills-badge">Default OFF</span>
                 </div>
                 <p class="row-desc" id="ws-skills-desc">Expose selected local SKILL.md folders read-only via @skill:&lt;id&gt;/SKILL.md without mounting $HOME or exposing ~/.claude or ~/.gemini credentials. Never overwritten by repository skills.</p>
-                <div id="ws-skill-presets" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px"></div>
-                <div id="ws-skill-custom-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"></div>
-                <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
-                  <input type="text" class="input" id="ws-skill-custom-input" placeholder="Custom skills directory path" style="flex:1;min-width:200px;max-width:380px">
+                <div id="ws-skill-presets" class="ws-chip-box"></div>
+                <div id="ws-skill-custom-chips" class="ws-chip-box ws-chip-box-sub"></div>
+                <div class="ws-inline-form">
+                  <input type="text" class="input ws-inline-input" id="ws-skill-custom-input" placeholder="Custom skills directory path">
                   <button type="button" class="btn btn-xs" id="ws-skill-browse-btn" data-action="open-folder" data-target="skill-root">Browse...</button>
                   <button type="button" class="btn btn-xs" id="ws-skill-add-btn" data-action="add-skill-root">Add</button>
                 </div>
@@ -552,7 +569,7 @@ __CONSOLE_CSS__
                   <span class="pill" id="ws-vision-badge">Default OFF</span>
                 </div>
                 <p class="row-desc" id="ws-vision-desc">Attach text vision descriptions or local offline OS OCR for MCP clients that strip image blocks (such as Gemini Web). Supports local Ollama / LM Studio, Gemini REST API, or zero-key OS OCR; standard ImageContent is always preserved.</p>
-                <p class="row-desc mono" id="ws-vision-meta" hidden style="margin-top:4px"></p>
+                <p class="row-desc mono row-sub-line" id="ws-vision-meta" hidden></p>
               </div>
               <div class="row-ctrl">
                 <button type="button" class="btn btn-sm" id="ws-vision-config-btn" data-action="open-vision-dialog">Configure...</button>
@@ -579,13 +596,13 @@ __CONSOLE_CSS__
                   <span id="ws-tok-title">Per-turn tool schema footprint</span>
                   <span class="pill ok" id="ws-tok-badge">~0 tok</span>
                 </div>
-                <p class="row-desc mono" id="ws-tok-stats" style="margin-top:4px"></p>
-                <div id="ws-tok-hub-tip" hidden style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px">
-                  <span class="row-desc" id="ws-tok-hub-tip-text" style="margin:0"></span>
+                <p class="row-desc mono row-sub-line" id="ws-tok-stats"></p>
+                <div id="ws-tok-hub-tip" class="ws-tok-hub-tip" hidden>
+                  <span class="row-desc" id="ws-tok-hub-tip-text"></span>
                   <button type="button" class="btn btn-sm" id="ws-tok-hub-jump-btn" data-action="jump-view" data-view="hub">Open MCP Hub ›</button>
                 </div>
               </div>
-              <div class="row-ctrl" style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+              <div class="row-ctrl row-ctrl-end">
                 <button type="button" class="btn btn-sm" id="ws-tok-full-btn" data-action="toolsets-preset" data-preset="full">Full</button>
                 <button type="button" class="btn btn-sm" id="ws-tok-lite-btn" data-action="toolsets-preset" data-preset="lite">Solo Lite</button>
                 <button type="button" class="btn btn-sm" id="ws-tok-prompt-btn" data-action="copy-cloud-prompt" title="MCP already injects workflow hints automatically; copy only if you want to save once into a Gem or Project">Gem/Project Preset</button>
@@ -593,13 +610,13 @@ __CONSOLE_CSS__
             </div>
 
             <div class="panel-row">
-              <details id="ws-toolsets-details" style="width:100%">
-                <summary style="cursor:pointer;display:flex;align-items:center;gap:8px;list-style:none">
-                  <span class="row-title" id="ws-toolsets-title" style="margin:0">Advanced: hide unused optional toolsets (set once, persists)</span>
+              <details id="ws-toolsets-details" class="ws-toolsets-details">
+                <summary class="ws-toolsets-sum">
+                  <span class="row-title" id="ws-toolsets-title">Advanced: hide unused optional toolsets (set once, persists)</span>
                   <span class="pill" id="ws-toolsets-summary-pill">All enabled</span>
                 </summary>
-                <p class="row-desc" id="ws-toolsets-desc" style="margin-top:6px">No need to toggle before each task. Turn off modules you rarely use (e.g. external memory or no Office edits) once to permanently lower per-turn tokens. Auto-checkpoints &amp; /ui rollback always stay active.</p>
-                <div id="ws-toolsets-wrap" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div>
+                <p class="row-desc ws-toolsets-desc" id="ws-toolsets-desc">No need to toggle before each task. Turn off modules you rarely use (e.g. external memory or no Office edits) once to permanently lower per-turn tokens. Auto-checkpoints &amp; /ui rollback always stay active.</p>
+                <div id="ws-toolsets-wrap" class="ws-toolsets-wrap"></div>
               </details>
             </div>
 
@@ -766,7 +783,7 @@ __CONSOLE_CSS__
         <div class="stack" id="mem-panel-board" hidden>
           <div class="panel lease-panel" id="collab-leases-panel" hidden>
             <div class="lease-head">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="lease-head-line">
                 <span class="lease-head-title" id="collab-leases-title">Active file leases</span>
                 <span class="pill warn mono" id="collab-leases-count">0</span>
               </div>
@@ -814,6 +831,8 @@ __CONSOLE_CSS__
                   <option value="handoff" id="collab-fkind-handoff">Handoff</option>
                   <option value="finding" id="collab-fkind-finding">Finding</option>
                   <option value="question" id="collab-fkind-question">Question</option>
+                  <option value="blocked" id="collab-fkind-blocked">Blocked</option>
+                  <option value="done" id="collab-fkind-done">Done</option>
                 </select>
                 <button type="button" class="btn btn-xs" id="btn-copy-handoff" data-action="copy-handoff-prompt">Copy handoff prompt</button>
               </div>
@@ -843,7 +862,7 @@ __CONSOLE_CSS__
 
         <div class="sec-group">
           <div class="sec-head">
-            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+            <div class="sec-title-line">
               <h2 class="sec-title" id="procs-title">Background processes</h2>
               <span class="meta-tag" id="procs-count-pill">0 procs</span>
             </div>
@@ -854,7 +873,7 @@ __CONSOLE_CSS__
 
         <div class="sec-group">
           <div class="sec-head">
-            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+            <div class="sec-title-line">
               <h2 class="sec-title" id="jobs-title">Async jobs (/jobs)</h2>
               <span class="meta-tag" id="jobs-count-pill">0 jobs</span>
             </div>
@@ -877,7 +896,7 @@ __CONSOLE_CSS__
 
         <div class="sec-group">
           <div class="sec-head">
-            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+            <div class="sec-title-line">
               <h2 class="sec-title" id="cp-title">Snapshots</h2>
               <span class="meta-tag" id="cp-count-pill">0 snapshots</span>
             </div>
@@ -939,12 +958,12 @@ __CONSOLE_CSS__
     <input type="text" class="input fp-path" id="fp-path-input" aria-label="Current path">
     <button type="button" class="btn btn-sm" id="fp-go-btn" data-action="fp-go">Go</button>
   </div>
-  <div style="margin-bottom:8px">
+  <div class="fp-filter-row">
     <input type="search" class="input full" id="fp-filter-input" placeholder="Filter folders...">
   </div>
   <div class="fp-list" id="fp-list" role="listbox" aria-label="Subfolders"></div>
   <div class="dlg-actions">
-    <span class="mono" id="fp-selected-preview" style="font-size:0.76rem;color:var(--muted);margin-right:auto;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+    <span class="mono fp-selected-preview" id="fp-selected-preview"></span>
     <button type="button" class="btn" id="fp-cancel-btn" data-action="close-dialog" data-dialog="folder-dialog" autofocus>Cancel</button>
     <button type="button" class="btn btn-primary" id="fp-select-btn" data-action="fp-select">Select folder</button>
   </div>
@@ -957,7 +976,7 @@ __CONSOLE_CSS__
   <div class="dlg-err" id="mdlg-err"></div>
   <div class="field">
     <label for="mdlg-path" id="mdlg-path-lbl">Folder path</label>
-    <div style="display:flex;gap:8px">
+    <div class="dlg-input-row">
       <input type="text" class="input mono full" id="mdlg-path" placeholder="Browse or enter an absolute path...">
       <button type="button" class="btn" id="mdlg-browse-btn" data-action="open-folder" data-target="mount">Browse...</button>
     </div>
@@ -987,13 +1006,13 @@ __CONSOLE_CSS__
   <p class="dlg-sub" id="hd-sub">Passwords and secret values stay hidden on this machine. Only names and addresses are shown.</p>
   <div class="dlg-err" id="hd-err"></div>
   <div class="disc-list" id="hd-list"></div>
-  <div class="dlg-actions" style="justify-content:space-between">
+  <div class="dlg-actions dlg-actions-split">
     <div class="seg" role="group" id="hd-mode-seg" aria-label="Import mode">
       <button type="button" data-hd-mode="auto" aria-pressed="true">Smart auto (rec.)</button>
       <button type="button" data-hd-mode="direct" aria-pressed="false">Load all directly</button>
       <button type="button" data-hd-mode="catalog" aria-pressed="false">Load all on demand</button>
     </div>
-    <div style="display:flex;gap:8px">
+    <div class="dlg-btn-pair">
       <button type="button" class="btn" id="hd-cancel" data-action="close-dialog" data-dialog="hub-discover-dialog" autofocus>Cancel</button>
       <button type="button" class="btn btn-primary" id="hd-import-btn" data-action="hub-do-import">Import selected</button>
     </div>
@@ -1005,7 +1024,7 @@ __CONSOLE_CSS__
   <h2 id="ha-title">Add MCP server</h2>
   <p class="dlg-sub" id="ha-sub">Connect a local tool, an online MCP URL, or another computer's GemBridge, or paste a JSON config.</p>
   <div class="dlg-err" id="ha-err"></div>
-  <div style="margin-bottom:12px">
+  <div class="ha-tab-bar">
     <div class="seg" role="group" id="ha-tab-seg" aria-label="Add method">
       <button type="button" data-ha-tab="form" aria-pressed="true" id="ha-tab-form">Form</button>
       <button type="button" data-ha-tab="json" aria-pressed="false" id="ha-tab-json">Paste JSON</button>
@@ -1041,17 +1060,17 @@ __CONSOLE_CSS__
       </div>
       <div class="field">
         <label for="ha-cwd" id="ha-cwd-lbl">Working directory (optional)</label>
-        <div style="display:flex;gap:8px">
+        <div class="dlg-input-row">
           <input type="text" class="input mono full" id="ha-cwd" placeholder="Leave blank to use primary workspace">
           <button type="button" class="btn btn-sm" id="ha-cwd-browse" data-action="open-folder" data-target="hub-cwd">Browse...</button>
         </div>
       </div>
       <div class="field">
         <label for="ha-env" id="ha-env-lbl">Environment variables (optional, KEY=VALUE per line)</label>
-        <textarea class="textarea full" id="ha-env" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="API_KEY=your_value"></textarea>
+        <textarea class="textarea full textarea-compact" id="ha-env" autocomplete="off" spellcheck="false" placeholder="API_KEY=your_value"></textarea>
         <span class="field-hint" id="ha-env-hint" hidden></span>
       </div>
-      <label class="check-line" id="ha-clear-env-wrap" hidden style="margin-bottom:10px">
+      <label class="check-line check-line-spaced" id="ha-clear-env-wrap" hidden>
         <input type="checkbox" id="ha-clear-env">
         <span id="ha-clear-env-lbl">Clear saved environment variables</span>
       </label>
@@ -1064,23 +1083,23 @@ __CONSOLE_CSS__
         <input type="url" class="input mono full" id="ha-url" autocomplete="off" spellcheck="false" placeholder="https://... or another PC: http://100.x.y.z:8787/mcp">
         <span class="field-hint" id="ha-url-hint" hidden></span>
       </div>
-      <label class="check-line" id="ha-lan-http-wrap" hidden style="margin-bottom:10px">
+      <label class="check-line check-line-spaced" id="ha-lan-http-wrap" hidden>
         <input type="checkbox" id="ha-allow-priv-http">
         <span id="ha-allow-priv-http-lbl">Allow unencrypted http:// on local LAN (trusted home/office Wi-Fi only)</span>
       </label>
       <div class="field">
         <label for="ha-headers" id="ha-headers-lbl">Access key / headers (optional, leave blank for web sign-in)</label>
-        <textarea class="textarea full" id="ha-headers" style="min-height:74px" autocomplete="off" spellcheck="false" placeholder="Only if given a static key, e.g. Authorization: Bearer your_token"></textarea>
+        <textarea class="textarea full textarea-compact" id="ha-headers" autocomplete="off" spellcheck="false" placeholder="Only if given a static key, e.g. Authorization: Bearer your_token"></textarea>
         <span class="field-hint" id="ha-headers-hint" hidden></span>
       </div>
-      <label class="check-line" id="ha-clear-headers-wrap" hidden style="margin-bottom:10px">
+      <label class="check-line check-line-spaced" id="ha-clear-headers-wrap" hidden>
         <input type="checkbox" id="ha-clear-headers">
         <span id="ha-clear-headers-lbl">Clear saved access keys</span>
       </label>
-      <p class="field-hint" id="ha-http-oauth-hint" style="margin:0 0 10px">How to fill: for services with web sign-in, leave the box above blank, click Save &amp; connect, then click Sign in. For another computer's GemBridge, paste its URL and gateway password.</p>
+      <p class="field-hint ha-oauth-hint" id="ha-http-oauth-hint">How to fill: for services with web sign-in, leave the box above blank, click Save &amp; connect, then click Sign in. For another computer's GemBridge, paste its URL and gateway password.</p>
       <div class="hub-oauth-bar" id="ha-edit-oauth-row" hidden>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="field-hint" id="ha-edit-oauth-lbl" style="color:var(--text-2);font-weight:500">Account sign-in</span>
+        <div class="hub-oauth-status-line">
+          <span class="field-hint ha-edit-oauth-lbl" id="ha-edit-oauth-lbl">Account sign-in</span>
           <span class="pill" id="ha-edit-oauth-status">Not signed in</span>
         </div>
         <div class="hub-oauth-bar-acts">
@@ -1098,15 +1117,15 @@ __CONSOLE_CSS__
     </div>
   </div>
 
-  <div class="field-row" style="align-items:center;margin-top:4px">
-    <div class="field" style="margin-bottom:0">
+  <div class="field-row ha-mode-row">
+    <div class="field field-no-mb">
       <label for="ha-mode" id="ha-mode-lbl">Tool loading</label>
       <select class="select" id="ha-mode">
         <option value="catalog" id="ha-opt-catalog">On demand (recommended, saves quota)</option>
         <option value="direct" id="ha-opt-direct">Load all directly (best for &lt;=5 tools)</option>
       </select>
     </div>
-    <label class="check-line" style="margin-top:18px">
+    <label class="check-line ha-ro-check">
       <input type="checkbox" id="ha-ro">
       <span id="ha-ro-lbl">Read-only tool (still works when writes are paused)</span>
     </label>
@@ -1125,7 +1144,7 @@ __CONSOLE_CSS__
   <div class="field">
     <input type="text" class="input mono full" id="hol-url-input" readonly>
   </div>
-  <p class="field-hint" id="hol-lan-note" hidden style="margin:0 0 8px"></p>
+  <p class="field-hint hol-lan-note" id="hol-lan-note" hidden></p>
   <div class="dlg-actions">
     <button type="button" class="btn" id="hol-close" data-action="close-dialog" data-dialog="hub-oauth-link-dialog" autofocus>Close</button>
     <button type="button" class="btn" id="hol-copy-btn" data-action="hub-oauth-copy-url">Copy sign-in link</button>
@@ -1152,7 +1171,7 @@ __CONSOLE_CSS__
   <div class="job-log-meta" id="job-log-meta"></div>
   <div class="job-log-cmd" id="job-log-cmd" hidden></div>
   <div class="dlg-err" id="job-log-err"></div>
-  <pre class="terminal-pre" id="job-log-pre" style="max-height:50vh;min-height:180px"></pre>
+  <pre class="terminal-pre job-log-pre" id="job-log-pre"></pre>
   <div class="dlg-actions">
     <button type="button" class="btn" id="job-log-copy" data-action="job-log-copy">Copy output</button>
     <button type="button" class="btn btn-danger" id="job-log-cancel" data-action="job-log-cancel" hidden>Cancel job</button>
@@ -1206,13 +1225,13 @@ __CONSOLE_CSS__
   </div>
   <div class="field">
     <label for="mem-dlg-content" id="mem-dlg-content-lbl">Content</label>
-    <textarea class="textarea full" id="mem-dlg-content" style="min-height:124px" placeholder="Full memory content..."></textarea>
+    <textarea class="textarea full mem-dlg-textarea" id="mem-dlg-content" placeholder="Full memory content..."></textarea>
   </div>
   <div class="field" id="mem-dlg-tags-field">
     <label for="mem-dlg-tags" id="mem-dlg-tags-lbl">Tags (optional, comma-separated)</label>
     <input type="text" class="input mono full" id="mem-dlg-tags" maxlength="200" placeholder="e.g. deploy, python, style">
   </div>
-  <label class="check-line" style="margin-top:4px">
+  <label class="check-line check-line-top">
     <input type="checkbox" id="mem-dlg-pinned">
     <span id="mem-dlg-pinned-lbl">Pinned (prioritized in Turn-0 digest)</span>
   </label>
@@ -1229,7 +1248,7 @@ __CONSOLE_CSS__
   <div class="dlg-err" id="vdlg-err"></div>
   <div class="field">
     <label id="vdlg-presets-lbl">Quick templates</label>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+    <div class="vdlg-presets-row">
       <button type="button" class="btn btn-sm" id="vdlg-preset-ollama" data-action="vision-preset" data-vp="ollama">Ollama (local)</button>
       <button type="button" class="btn btn-sm" id="vdlg-preset-lmstudio" data-action="vision-preset" data-vp="lmstudio">LM Studio (local)</button>
       <button type="button" class="btn btn-sm" id="vdlg-preset-gemini" data-action="vision-preset" data-vp="gemini">Gemini API</button>
@@ -1260,12 +1279,12 @@ __CONSOLE_CSS__
       <label for="vdlg-key" id="vdlg-key-lbl">API Key (optional for local Ollama / LM Studio)</label>
       <input type="password" class="input mono full" id="vdlg-key" autocomplete="off" placeholder="Enter API key (leave blank for local Ollama / LM Studio)">
     </div>
-    <label class="check-line" id="vdlg-clear-key-wrap" hidden style="margin-bottom:10px">
+    <label class="check-line check-line-spaced" id="vdlg-clear-key-wrap" hidden>
       <input type="checkbox" id="vdlg-clear-key">
       <span id="vdlg-clear-key-lbl">Clear saved API key</span>
     </label>
   </div>
-  <label class="check-line" id="vdlg-auto-wrap" hidden style="margin-top:4px">
+  <label class="check-line check-line-top" id="vdlg-auto-wrap" hidden>
     <input type="checkbox" id="vdlg-auto" checked>
     <span id="vdlg-auto-lbl">Automatically include vision description / OCR on files_read_image</span>
   </label>

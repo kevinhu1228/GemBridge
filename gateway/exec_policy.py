@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import collections
+from dataclasses import dataclass
+import difflib
 import json
 import os
 from pathlib import Path
@@ -336,6 +338,96 @@ def _is_git_status_verbose_flag(tok: str) -> bool:
     return tok.startswith("-") and "v" in tok[1:]
 
 
+_GIT_BRANCH_RO_BOOL_LONG: frozenset[str] = frozenset(
+    {
+        "--no-pager",
+        "--list",
+        "--all",
+        "--remotes",
+        "--show-current",
+        "--verbose",
+        "--no-verbose",
+        "--no-abbrev",
+        "--no-color",
+        "--no-column",
+        "--ignore-case",
+        "--no-ignore-case",
+        "--omit-empty",
+        "--no-omit-empty",
+    }
+)
+_GIT_BRANCH_RO_OPT_VAL_LONG: frozenset[str] = frozenset({"--color", "--abbrev", "--column"})
+_GIT_BRANCH_RO_COMMIT_FILTER_LONG: frozenset[str] = frozenset({"--merged", "--no-merged"})
+_GIT_BRANCH_RO_REQ_VAL_LONG: frozenset[str] = frozenset(
+    {"--contains", "--no-contains", "--points-at", "--sort", "--format"}
+)
+_GIT_BRANCH_RO_BOOL_SHORT: frozenset[str] = frozenset("arviql")
+
+
+def _is_git_branch_readonly(branch_args: list[str]) -> bool:
+    """Return True strictly when `git branch` uses exact allowlisted read-only display flags."""
+    has_explicit_list = False
+    allow_one_commit_arg = False
+    after_dd = False
+    i = 0
+    while i < len(branch_args):
+        tok = branch_args[i]
+        if after_dd:
+            if not has_explicit_list:
+                return False
+            i += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            allow_one_commit_arg = False
+            i += 1
+            continue
+        if tok.startswith("--"):
+            allow_one_commit_arg = False
+            opt, has_eq, _val = tok.partition("=")
+            if opt in _GIT_BRANCH_RO_BOOL_LONG:
+                if has_eq:
+                    return False
+                if opt == "--list":
+                    has_explicit_list = True
+                i += 1
+                continue
+            if opt in _GIT_BRANCH_RO_OPT_VAL_LONG:
+                i += 1
+                continue
+            if opt in _GIT_BRANCH_RO_COMMIT_FILTER_LONG:
+                if not has_eq:
+                    allow_one_commit_arg = True
+                i += 1
+                continue
+            if opt in _GIT_BRANCH_RO_REQ_VAL_LONG:
+                if has_eq:
+                    i += 1
+                else:
+                    if i + 1 >= len(branch_args):
+                        return False
+                    i += 2
+                continue
+            return False
+        if tok.startswith("-") and len(tok) > 1:
+            allow_one_commit_arg = False
+            chars = tok[1:]
+            if not all(ch in _GIT_BRANCH_RO_BOOL_SHORT for ch in chars):
+                return False
+            i += 1
+            continue
+        # Positional argument: only allowed after explicit `--list` (pattern) or single commit after `--[no-]merged`
+        if allow_one_commit_arg:
+            allow_one_commit_arg = False
+            i += 1
+            continue
+        if has_explicit_list:
+            i += 1
+            continue
+        return False
+    return True
+
+
 def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
     if not isinstance(tool, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         return False
@@ -352,6 +444,8 @@ def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
             if tok == "--no-pager":
                 idx += 1
             elif tok == "-C":
+                if idx + 1 >= len(args):
+                    return False
                 idx += 2
             elif tok.startswith("-C") and len(tok) > 2:
                 idx += 1
@@ -378,21 +472,7 @@ def _is_tool_call_readonly(tool: str, args: list[str]) -> bool:
                     return False
                 break
         if sub == "branch":
-            mutating_branch_flags = {
-                "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u",
-                "--delete", "--move", "--copy", "--force",
-                "--set-upstream", "--set-upstream-to", "--unset-upstream",
-                "--edit-description", "--create-reflog", "--track", "--no-track",
-            }
-            for tok in args[idx + 1 :]:
-                low = tok.lower()
-                if tok in mutating_branch_flags or any(low.startswith(f + "=") for f in mutating_branch_flags):
-                    return False
-                if tok.startswith("-") and not tok.startswith("--"):
-                    if any(ch in tok[1:] for ch in ("d", "D", "m", "M", "c", "C", "f", "u")):
-                        return False
-                if not tok.startswith("-"):
-                    return False
+            return _is_git_branch_readonly(args[idx + 1 :])
         return True
     return False
 
@@ -455,6 +535,15 @@ GIT_FORBIDDEN_LONG_FLAGS = (
     "--template",
     "--separate-git-dir",
     "--open-files-in-pager",
+    "--contents",
+    "--ignore-revs-file",
+    "--exclude-from",
+    "--exclude-per-directory",
+    "--pathspec-from-file",
+    "--mirror",
+    "--strategy",
+    "--ext-grep",
+    "--gpg-sign",
 )
 GIT_VALUE_SKIP_BY_SUBCMD: dict[str, set[str]] = {
     "commit": {"-m", "--message"},
@@ -466,6 +555,952 @@ GIT_VALUE_SKIP_BY_SUBCMD: dict[str, set[str]] = {
     "show": {"--grep", "-S", "-G"},
     "diff": {"--grep", "-S", "-G"},
 }
+
+
+@dataclass(frozen=True)
+class _GitSubcmdSpec:
+    bool_long: frozenset[str] = frozenset()
+    opt_val_long: frozenset[str] = frozenset()
+    req_val_long: frozenset[str] = frozenset()
+    bool_short: frozenset[str] = frozenset()
+    opt_arg_short: frozenset[str] = frozenset()
+    req_val_short: frozenset[str] = frozenset()
+    allow_numeric_short: bool = False
+
+
+_GIT_DIFF_BOOL_LONG: frozenset[str] = frozenset(
+    {
+        "--no-pager",
+        "--patch",
+        "--no-patch",
+        "--numstat",
+        "--shortstat",
+        "--raw",
+        "--patch-with-raw",
+        "--patch-with-stat",
+        "--summary",
+        "--compact-summary",
+        "--no-compact-summary",
+        "--name-only",
+        "--name-status",
+        "--check",
+        "--binary",
+        "--full-index",
+        "--no-full-index",
+        "--no-color",
+        "--no-abbrev",
+        "--no-prefix",
+        "--default-prefix",
+        "--find-copies-harder",
+        "--no-find-copies-harder",
+        "--no-renames",
+        "--renames",
+        "--rename-empty",
+        "--no-rename-empty",
+        "--minimal",
+        "--patience",
+        "--histogram",
+        "--indent-heuristic",
+        "--no-indent-heuristic",
+        "--ignore-all-space",
+        "--ignore-space-change",
+        "--ignore-space-at-eol",
+        "--ignore-cr-at-eol",
+        "--ignore-blank-lines",
+        "--text",
+        "--no-text",
+        "--exit-code",
+        "--no-exit-code",
+        "--quiet",
+        "--no-quiet",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--pickaxe-all",
+        "--pickaxe-regex",
+        "--cumulative",
+        "--function-context",
+        "--no-function-context",
+        "--irreversible-delete",
+    }
+)
+_GIT_DIFF_OPT_VAL_LONG: frozenset[str] = frozenset(
+    {
+        "--stat",
+        "--color",
+        "--abbrev",
+        "--unified",
+        "--dirstat",
+        "--dirstat-by-file",
+        "--find-renames",
+        "--find-copies",
+        "--break-rewrites",
+        "--word-diff",
+        "--color-words",
+        "--color-moved",
+        "--ignore-submodules",
+        "--submodule",
+        "--relative",
+    }
+)
+_GIT_DIFF_REQ_VAL_LONG: frozenset[str] = frozenset(
+    {
+        "--stat-width",
+        "--stat-name-width",
+        "--stat-graph-width",
+        "--stat-count",
+        "--ws-error-highlight",
+        "--src-prefix",
+        "--dst-prefix",
+        "--line-prefix",
+        "--inter-hunk-context",
+        "--diff-algorithm",
+        "--anchored",
+        "--word-diff-regex",
+        "--color-moved-ws",
+        "--ignore-matching-lines",
+        "--diff-filter",
+        "--max-depth",
+        "--find-object",
+    }
+)
+
+_GIT_LOG_SPEC = _GitSubcmdSpec(
+    bool_long=_GIT_DIFF_BOOL_LONG
+    | frozenset(
+        {
+            "--oneline",
+            "--graph",
+            "--no-decorate",
+            "--abbrev-commit",
+            "--no-abbrev-commit",
+            "--full-history",
+            "--dense",
+            "--sparse",
+            "--simplify-merges",
+            "--ancestry-path",
+            "--first-parent",
+            "--merges",
+            "--no-merges",
+            "--no-min-parents",
+            "--no-max-parents",
+            "--follow",
+            "--no-follow",
+            "--all",
+            "--boundary",
+            "--left-right",
+            "--cherry",
+            "--cherry-mark",
+            "--cherry-pick",
+            "--walk-reflogs",
+            "--reverse",
+            "--topo-order",
+            "--author-date-order",
+            "--date-order",
+            "--all-match",
+            "--invert-grep",
+            "--regexp-ignore-case",
+            "--basic-regexp",
+            "--extended-regexp",
+            "--fixed-strings",
+            "--perl-regexp",
+            "--mailmap",
+            "--use-mailmap",
+            "--no-use-mailmap",
+            "--source",
+            "--notes",
+            "--no-notes",
+            "--show-signature",
+            "--do-walk",
+            "--no-expand-tabs",
+        }
+    ),
+    opt_val_long=_GIT_DIFF_OPT_VAL_LONG
+    | frozenset(
+        {
+            "--decorate",
+            "--expand-tabs",
+            "--branches",
+            "--tags",
+            "--remotes",
+            "--no-walk",
+        }
+    ),
+    req_val_long=_GIT_DIFF_REQ_VAL_LONG
+    | frozenset(
+        {
+            "--pretty",
+            "--format",
+            "--tformat",
+            "--date",
+            "--since",
+            "--after",
+            "--until",
+            "--before",
+            "--author",
+            "--committer",
+            "--grep",
+            "--max-count",
+            "--skip",
+            "--min-parents",
+            "--max-parents",
+            "--encoding",
+            "--decorate-refs",
+            "--decorate-refs-exclude",
+            "--glob",
+            "--exclude",
+        }
+    ),
+    bool_short=frozenset("psuWzaRwbgimcvEFP"),
+    opt_arg_short=frozenset("UMBCDX"),
+    req_val_short=frozenset("nSGIL"),
+    allow_numeric_short=True,
+)
+
+_GIT_SUBCMD_SPECS: dict[str, _GitSubcmdSpec] = {
+    "status": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--short",
+                "--no-short",
+                "--branch",
+                "--no-branch",
+                "--show-stash",
+                "--no-show-stash",
+                "--ahead-behind",
+                "--no-ahead-behind",
+                "--long",
+                "--no-long",
+                "--null",
+                "--no-null",
+                "--no-renames",
+                "--renames",
+                "--no-verbose",
+                "--no-column",
+            }
+        ),
+        opt_val_long=frozenset(
+            {
+                "--porcelain",
+                "--untracked-files",
+                "--ignored",
+                "--ignore-submodules",
+                "--column",
+                "--find-renames",
+            }
+        ),
+        bool_short=frozenset("sbz"),
+        opt_arg_short=frozenset("uM"),
+    ),
+    "diff": _GitSubcmdSpec(
+        bool_long=_GIT_DIFF_BOOL_LONG
+        | frozenset({"--cached", "--staged", "--merge-base", "--base", "--ours", "--theirs"}),
+        opt_val_long=_GIT_DIFF_OPT_VAL_LONG,
+        req_val_long=_GIT_DIFF_REQ_VAL_LONG,
+        bool_short=frozenset("psuWzaRwb123"),
+        opt_arg_short=frozenset("UMBCDX"),
+        req_val_short=frozenset("SGI"),
+    ),
+    "log": _GIT_LOG_SPEC,
+    "show": _GIT_LOG_SPEC,
+    "reflog": _GIT_LOG_SPEC,
+    "rev-parse": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--verify",
+                "--quiet",
+                "--symbolic",
+                "--symbolic-full-name",
+                "--show-toplevel",
+                "--show-prefix",
+                "--show-cdup",
+                "--show-superproject-working-tree",
+                "--is-inside-git-dir",
+                "--is-inside-work-tree",
+                "--is-bare-repository",
+                "--is-shallow-repository",
+                "--all",
+                "--no-flags",
+                "--end-of-options",
+            }
+        ),
+        opt_val_long=frozenset(
+            {
+                "--abbrev-ref",
+                "--short",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--show-object-format",
+            }
+        ),
+        req_val_long=frozenset({"--default"}),
+        bool_short=frozenset("q"),
+    ),
+    "ls-files": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--cached",
+                "--no-cached",
+                "--deleted",
+                "--no-deleted",
+                "--modified",
+                "--no-modified",
+                "--others",
+                "--no-others",
+                "--ignored",
+                "--no-ignored",
+                "--stage",
+                "--no-stage",
+                "--killed",
+                "--no-killed",
+                "--directory",
+                "--no-directory",
+                "--eol",
+                "--no-eol",
+                "--empty-directory",
+                "--no-empty-directory",
+                "--unmerged",
+                "--no-unmerged",
+                "--resolve-undo",
+                "--no-resolve-undo",
+                "--exclude-standard",
+                "--full-name",
+                "--recurse-submodules",
+                "--no-recurse-submodules",
+                "--error-unmatch",
+                "--no-error-unmatch",
+                "--no-abbrev",
+                "--deduplicate",
+                "--no-deduplicate",
+                "--sparse",
+                "--no-sparse",
+            }
+        ),
+        opt_val_long=frozenset({"--abbrev"}),
+        req_val_long=frozenset({"--exclude", "--format", "--with-tree"}),
+        bool_short=frozenset("ztvcdmosiku"),
+        req_val_short=frozenset("x"),
+    ),
+    "blame": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--incremental",
+                "--no-incremental",
+                "--root",
+                "--no-root",
+                "--show-stats",
+                "--no-show-stats",
+                "--progress",
+                "--no-progress",
+                "--score-debug",
+                "--no-score-debug",
+                "--show-name",
+                "--no-show-name",
+                "--show-number",
+                "--no-show-number",
+                "--porcelain",
+                "--no-porcelain",
+                "--line-porcelain",
+                "--no-line-porcelain",
+                "--show-email",
+                "--no-show-email",
+                "--color-lines",
+                "--no-color-lines",
+                "--color-by-age",
+                "--no-color-by-age",
+                "--no-abbrev",
+                "--no-textconv",
+            }
+        ),
+        opt_val_long=frozenset({"--abbrev"}),
+        req_val_long=frozenset({"--diff-algorithm", "--ignore-rev", "--date"}),
+        bool_short=frozenset("bnpctlsew"),
+        opt_arg_short=frozenset("MC"),
+        req_val_short=frozenset("L"),
+    ),
+    "grep": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--cached",
+                "--no-cached",
+                "--index",
+                "--untracked",
+                "--no-untracked",
+                "--exclude-standard",
+                "--no-exclude-standard",
+                "--recurse-submodules",
+                "--no-recurse-submodules",
+                "--invert-match",
+                "--no-invert-match",
+                "--ignore-case",
+                "--no-ignore-case",
+                "--word-regexp",
+                "--no-word-regexp",
+                "--text",
+                "--no-text",
+                "--no-textconv",
+                "--recursive",
+                "--no-recursive",
+                "--extended-regexp",
+                "--no-extended-regexp",
+                "--basic-regexp",
+                "--no-basic-regexp",
+                "--fixed-strings",
+                "--no-fixed-strings",
+                "--perl-regexp",
+                "--no-perl-regexp",
+                "--line-number",
+                "--no-line-number",
+                "--column",
+                "--no-column",
+                "--full-name",
+                "--no-full-name",
+                "--files-with-matches",
+                "--no-files-with-matches",
+                "--name-only",
+                "--no-name-only",
+                "--files-without-match",
+                "--no-files-without-match",
+                "--null",
+                "--no-null",
+                "--only-matching",
+                "--no-only-matching",
+                "--count",
+                "--no-count",
+                "--no-color",
+                "--break",
+                "--no-break",
+                "--heading",
+                "--no-heading",
+                "--show-function",
+                "--no-show-function",
+                "--function-context",
+                "--no-function-context",
+                "--and",
+                "--or",
+                "--not",
+                "--quiet",
+                "--no-quiet",
+                "--all-match",
+                "--no-all-match",
+            }
+        ),
+        opt_val_long=frozenset({"--color"}),
+        req_val_long=frozenset(
+            {
+                "--max-depth",
+                "--context",
+                "--before-context",
+                "--after-context",
+                "--threads",
+                "--max-count",
+            }
+        ),
+        bool_short=frozenset("viwaIrEFGPnhHlLzocpWq"),
+        req_val_short=frozenset("eCBA m".replace(" ", "")),
+        allow_numeric_short=True,
+    ),
+    "branch": _GitSubcmdSpec(
+        bool_long=_GIT_BRANCH_RO_BOOL_LONG
+        | frozenset({"--delete", "--move", "--copy", "--unset-upstream", "--no-track"}),
+        opt_val_long=_GIT_BRANCH_RO_OPT_VAL_LONG
+        | _GIT_BRANCH_RO_COMMIT_FILTER_LONG
+        | frozenset({"--track"}),
+        req_val_long=_GIT_BRANCH_RO_REQ_VAL_LONG | frozenset({"--set-upstream-to"}),
+        bool_short=_GIT_BRANCH_RO_BOOL_SHORT | frozenset("dDmMct"),
+        req_val_short=frozenset("u"),
+    ),
+    "add": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--dry-run",
+                "--no-dry-run",
+                "--verbose",
+                "--no-verbose",
+                "--update",
+                "--no-update",
+                "--all",
+                "--no-all",
+                "--ignore-removal",
+                "--no-ignore-removal",
+                "--intent-to-add",
+                "--no-intent-to-add",
+                "--refresh",
+                "--ignore-errors",
+                "--ignore-missing",
+                "--renormalize",
+                "--sparse",
+                "--no-sparse",
+            }
+        ),
+        req_val_long=frozenset({"--chmod"}),
+        bool_short=frozenset("nvuAN"),
+    ),
+    "commit": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--all",
+                "--no-all",
+                "--amend",
+                "--no-edit",
+                "--dry-run",
+                "--short",
+                "--branch",
+                "--porcelain",
+                "--long",
+                "--null",
+                "--signoff",
+                "--no-signoff",
+                "--reset-author",
+                "--allow-empty",
+                "--allow-empty-message",
+                "--no-verify",
+                "--verify",
+                "--quiet",
+                "--verbose",
+                "--no-verbose",
+                "--status",
+                "--no-status",
+                "--include",
+                "--only",
+            }
+        ),
+        opt_val_long=frozenset({"--untracked-files"}),
+        req_val_long=frozenset(
+            {
+                "--message",
+                "--author",
+                "--date",
+                "--cleanup",
+                "--reuse-message",
+                "--fixup",
+                "--squash",
+                "--trailer",
+            }
+        ),
+        bool_short=frozenset("aqvsnio"),
+        opt_arg_short=frozenset("u"),
+        req_val_short=frozenset("mC"),
+    ),
+    "checkout": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--quiet",
+                "--no-quiet",
+                "--progress",
+                "--no-progress",
+                "--merge",
+                "--no-merge",
+                "--detach",
+                "--no-detach",
+                "--no-track",
+                "--ours",
+                "--theirs",
+                "--guess",
+                "--no-guess",
+                "--overlay",
+                "--no-overlay",
+                "--overwrite-ignore",
+                "--no-overwrite-ignore",
+                "--ignore-other-worktrees",
+                "--no-ignore-other-worktrees",
+            }
+        ),
+        opt_val_long=frozenset({"--track", "--recurse-submodules"}),
+        req_val_long=frozenset({"--conflict", "--orphan"}),
+        bool_short=frozenset("qmdt23"),
+        req_val_short=frozenset("b"),
+    ),
+    "switch": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--quiet",
+                "--no-quiet",
+                "--progress",
+                "--no-progress",
+                "--merge",
+                "--no-merge",
+                "--detach",
+                "--no-detach",
+                "--no-track",
+                "--guess",
+                "--no-guess",
+                "--ignore-other-worktrees",
+                "--no-ignore-other-worktrees",
+            }
+        ),
+        opt_val_long=frozenset({"--track", "--recurse-submodules"}),
+        req_val_long=frozenset({"--create", "--conflict", "--orphan"}),
+        bool_short=frozenset("qmdt"),
+        req_val_short=frozenset("c"),
+    ),
+    "restore": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--staged",
+                "--no-staged",
+                "--worktree",
+                "--no-worktree",
+                "--quiet",
+                "--no-quiet",
+                "--progress",
+                "--no-progress",
+                "--merge",
+                "--no-merge",
+                "--ours",
+                "--theirs",
+                "--ignore-unmerged",
+                "--no-ignore-unmerged",
+                "--overlay",
+                "--no-overlay",
+            }
+        ),
+        opt_val_long=frozenset({"--recurse-submodules"}),
+        req_val_long=frozenset({"--source", "--conflict"}),
+        bool_short=frozenset("SWqm23"),
+        req_val_short=frozenset("s"),
+    ),
+    "stash": _GitSubcmdSpec(
+        bool_long=_GIT_DIFF_BOOL_LONG
+        | frozenset(
+            {
+                "--oneline",
+                "--index",
+                "--keep-index",
+                "--no-keep-index",
+                "--include-untracked",
+                "--no-include-untracked",
+                "--only-untracked",
+                "--all",
+                "--staged",
+            }
+        ),
+        opt_val_long=_GIT_DIFF_OPT_VAL_LONG,
+        req_val_long=_GIT_DIFF_REQ_VAL_LONG | frozenset({"--message"}),
+        bool_short=frozenset("ukqaSp"),
+        opt_arg_short=frozenset("U"),
+        req_val_short=frozenset("mn"),
+        allow_numeric_short=True,
+    ),
+    "merge": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--stat",
+                "--no-stat",
+                "--summary",
+                "--no-summary",
+                "--compact-summary",
+                "--no-compact-summary",
+                "--squash",
+                "--no-squash",
+                "--commit",
+                "--no-commit",
+                "--no-edit",
+                "--ff",
+                "--no-ff",
+                "--ff-only",
+                "--rerere-autoupdate",
+                "--no-rerere-autoupdate",
+                "--verify-signatures",
+                "--no-verify-signatures",
+                "--verbose",
+                "--no-verbose",
+                "--quiet",
+                "--no-quiet",
+                "--abort",
+                "--quit",
+                "--continue",
+                "--allow-unrelated-histories",
+                "--no-allow-unrelated-histories",
+                "--progress",
+                "--no-progress",
+                "--autostash",
+                "--no-autostash",
+                "--overwrite-ignore",
+                "--no-overwrite-ignore",
+                "--signoff",
+                "--no-signoff",
+                "--no-verify",
+                "--verify",
+            }
+        ),
+        opt_val_long=frozenset({"--log"}),
+        req_val_long=frozenset({"--message", "--cleanup", "--into-name"}),
+        bool_short=frozenset("nvq"),
+        req_val_short=frozenset("m"),
+    ),
+    "fetch": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--verbose",
+                "--no-verbose",
+                "--quiet",
+                "--no-quiet",
+                "--all",
+                "--no-all",
+                "--set-upstream",
+                "--append",
+                "--no-append",
+                "--atomic",
+                "--no-atomic",
+                "--multiple",
+                "--tags",
+                "--no-tags",
+                "--prefetch",
+                "--prune",
+                "--no-prune",
+                "--prune-tags",
+                "--no-prune-tags",
+                "--dry-run",
+                "--porcelain",
+                "--keep",
+                "--no-keep",
+                "--update-head-ok",
+                "--progress",
+                "--no-progress",
+                "--unshallow",
+                "--refetch",
+                "--update-shallow",
+                "--ipv4",
+                "--ipv6",
+                "--show-forced-updates",
+                "--no-show-forced-updates",
+                "--no-auto-maintenance",
+                "--no-auto-gc",
+                "--no-write-fetch-head",
+            }
+        ),
+        opt_val_long=frozenset({"--recurse-submodules"}),
+        req_val_long=frozenset({"--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--jobs", "--filter"}),
+        bool_short=frozenset("vqatnpPku46"),
+        req_val_short=frozenset("j"),
+    ),
+    "pull": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--verbose",
+                "--no-verbose",
+                "--quiet",
+                "--no-quiet",
+                "--progress",
+                "--no-progress",
+                "--stat",
+                "--no-stat",
+                "--compact-summary",
+                "--no-compact-summary",
+                "--squash",
+                "--no-squash",
+                "--commit",
+                "--no-commit",
+                "--no-edit",
+                "--ff",
+                "--no-ff",
+                "--ff-only",
+                "--verify",
+                "--no-verify",
+                "--verify-signatures",
+                "--no-verify-signatures",
+                "--autostash",
+                "--no-autostash",
+                "--allow-unrelated-histories",
+                "--no-allow-unrelated-histories",
+                "--all",
+                "--no-all",
+                "--append",
+                "--no-append",
+                "--tags",
+                "--no-tags",
+                "--prune",
+                "--no-prune",
+                "--dry-run",
+                "--keep",
+                "--unshallow",
+                "--update-shallow",
+                "--ipv4",
+                "--ipv6",
+                "--show-forced-updates",
+                "--no-show-forced-updates",
+                "--set-upstream",
+                "--signoff",
+                "--no-signoff",
+                "--no-rebase",
+            }
+        ),
+        opt_val_long=frozenset({"--rebase", "--recurse-submodules", "--log", "--jobs"}),
+        req_val_long=frozenset({"--cleanup", "--depth", "--deepen", "--shallow-since", "--shallow-exclude"}),
+        bool_short=frozenset("vqrnatpk46"),
+        opt_arg_short=frozenset("j"),
+    ),
+    "mv": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {"--no-pager", "--verbose", "--no-verbose", "--dry-run", "--no-dry-run", "--sparse", "--no-sparse"}
+        ),
+        bool_short=frozenset("vnk"),
+    ),
+    "rm": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--dry-run",
+                "--no-dry-run",
+                "--quiet",
+                "--no-quiet",
+                "--cached",
+                "--no-cached",
+                "--ignore-unmatch",
+                "--no-ignore-unmatch",
+                "--sparse",
+                "--no-sparse",
+            }
+        ),
+        bool_short=frozenset("nqr"),
+    ),
+    "cherry-pick": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--quit",
+                "--continue",
+                "--abort",
+                "--skip",
+                "--no-commit",
+                "--commit",
+                "--no-edit",
+                "--signoff",
+                "--no-signoff",
+                "--rerere-autoupdate",
+                "--no-rerere-autoupdate",
+                "--ff",
+                "--no-ff",
+                "--allow-empty",
+                "--allow-empty-message",
+                "--keep-redundant-commits",
+            }
+        ),
+        req_val_long=frozenset({"--cleanup", "--mainline", "--empty"}),
+        bool_short=frozenset("nsx"),
+        req_val_short=frozenset("m"),
+    ),
+    "tag": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--list",
+                "--delete",
+                "--verify",
+                "--annotate",
+                "--no-annotate",
+                "--no-edit",
+                "--no-column",
+                "--no-color",
+                "--ignore-case",
+                "--no-ignore-case",
+                "--omit-empty",
+                "--no-omit-empty",
+            }
+        ),
+        opt_val_long=frozenset({"--column", "--color", "--merged", "--no-merged"}),
+        req_val_long=frozenset(
+            {
+                "--message",
+                "--cleanup",
+                "--trailer",
+                "--contains",
+                "--no-contains",
+                "--points-at",
+                "--sort",
+                "--format",
+            }
+        ),
+        bool_short=frozenset("ldvai"),
+        opt_arg_short=frozenset("n"),
+        req_val_short=frozenset("m"),
+    ),
+    "push": _GitSubcmdSpec(
+        bool_long=frozenset(
+            {
+                "--no-pager",
+                "--delete",
+                "--tags",
+                "--no-tags",
+                "--follow-tags",
+                "--no-follow-tags",
+                "--dry-run",
+                "--no-dry-run",
+                "--porcelain",
+                "--no-porcelain",
+                "--set-upstream",
+                "--no-set-upstream",
+                "--verbose",
+                "--no-verbose",
+                "--quiet",
+                "--no-quiet",
+                "--progress",
+                "--no-progress",
+                "--atomic",
+                "--no-atomic",
+                "--no-verify",
+                "--verify",
+                "--ipv4",
+                "--ipv6",
+                "--thin",
+                "--no-thin",
+            }
+        ),
+        opt_val_long=frozenset({"--force-with-lease", "--recurse-submodules"}),
+        req_val_long=frozenset({"--push-option"}),
+        bool_short=frozenset("duvq46n"),
+        req_val_short=frozenset("o"),
+    ),
+}
+
+
+def _raise_disallowed_git_long_flag(subcmd: str, raw_arg: str, spec: _GitSubcmdSpec) -> None:
+    opt_name = raw_arg.split("=", 1)[0]
+    opt_low = opt_name.lower()
+    if (
+        (subcmd == "push" and (opt_low == "--mirror" or "--mirror".startswith(opt_low)))
+        or (opt_low.startswith("--force") and not (subcmd == "push" and opt_low == "--force-with-lease"))
+        or any(fl == opt_low or fl.startswith(opt_low) for fl in GIT_FORBIDDEN_LONG_FLAGS)
+    ):
+        raise GatewayPermissionError(
+            f"git flag not allowed: {raw_arg}",
+            hint=(
+                "Dangerous git flags (--force, --open-files-in-pager, --upload-pack, --receive-pack, "
+                "--output, --contents, --ignore-revs-file, --exclude-from, --mirror, --strategy, "
+                "--no-index, --ext-diff, --textconv, --git-dir, --file, etc.) and their abbreviations are blocked."
+            ),
+        )
+    all_valid = sorted(spec.bool_long | spec.opt_val_long | spec.req_val_long)
+    suggestions = [fl for fl in all_valid if fl.startswith(opt_low)]
+    if not suggestions:
+        suggestions = difflib.get_close_matches(opt_low, all_valid, n=3, cutoff=0.6)
+    if suggestions:
+        sugg_str = ", ".join(suggestions[:4])
+        hint = (
+            f"Abbreviated or disallowed git flag '{opt_name}' for 'git {subcmd}'. "
+            f"Did you mean: {sugg_str}? Pass exact full flag spellings (Git option abbreviations are blocked)."
+        )
+    else:
+        sample = ", ".join(all_valid[:8])
+        hint = (
+            f"Flag '{opt_name}' is not in the 'git {subcmd}' allowlist. "
+            f"Pass exact full flag spellings (e.g. {sample})."
+        )
+    raise GatewayPermissionError(f"git flag not allowed for '{subcmd}': {raw_arg}", hint=hint)
 GIT_SENSITIVE_ADD_EXCLUDES = (
     ":(exclude).env",
     ":(exclude).env.*",
@@ -1137,90 +2172,179 @@ def _build_git_argv(
         git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
         return [*build_readonly_git_prefix(git_bin), *rest], effective_cwd, active_root
 
-    value_skip_flags = GIT_VALUE_SKIP_BY_SUBCMD.get(subcmd, set())
+    spec = _GIT_SUBCMD_SPECS.get(subcmd)
+    if spec is None:
+        raise GatewayPermissionError(
+            f"git subcommand not allowed: {subcmd}",
+            hint=f"Allowed git subcommands: {', '.join(sorted(allowed_subs))}.",
+        )
+
     after_dashdash = False
-    skip_next = False
     non_flag_args: list[str] = []
     post_dashdash_args: list[str] = []
     has_broad_add = False
     push_has_force_with_lease = False
     push_has_delete = False
+    last_flag_end_idx = 0
 
-    for a in sub_args:
-        if skip_next:
-            skip_next = False
-            continue
+    arg_i = 0
+    while arg_i < len(sub_args):
+        a = sub_args[arg_i]
         if after_dashdash:
             post_dashdash_args.append(a)
+            arg_i += 1
             continue
         if a == "--":
             after_dashdash = True
+            arg_i += 1
             continue
-        if a.startswith("-"):
-            low = a.lower()
-            if subcmd == "push" and low == "--mirror":
-                raise GatewayPermissionError(
-                    "git push --mirror is blocked",
-                    hint="Push explicit branch refspecs instead of --mirror (which can delete or overwrite protected branches).",
-                )
-            if subcmd == "push" and (low == "--delete" or low == "-d"):
-                push_has_delete = True
-                continue
-            if subcmd == "push" and (low == "--force-with-lease" or low.startswith("--force-with-lease=")):
-                push_has_force_with_lease = True
-                continue
-            if any(
-                (low.startswith("--force") if f == "--force" else (low == f or low.startswith(f + "=")))
-                for f in GIT_FORBIDDEN_LONG_FLAGS
+        if a.startswith("--"):
+            opt_name, has_eq, _opt_val = a.partition("=")
+            opt_low = opt_name.lower()
+            # Defense-in-depth: always check exact forbidden list first
+            if (
+                (subcmd == "push" and opt_low == "--mirror")
+                or (opt_low.startswith("--force") and not (subcmd == "push" and opt_name == "--force-with-lease"))
+                or opt_low in GIT_FORBIDDEN_LONG_FLAGS
             ):
+                _raise_disallowed_git_long_flag(subcmd, a, spec)
+
+            if opt_name in spec.bool_long:
+                if has_eq:
+                    raise GatewayPermissionError(
+                        f"git flag '{opt_name}' does not take an '=value' argument: {a}",
+                        hint=f"Pass '{opt_name}' without '=value'.",
+                    )
+                if subcmd == "push" and opt_name == "--delete":
+                    push_has_delete = True
+                if subcmd == "add" and opt_name in ("--all", "--update"):
+                    has_broad_add = True
+                arg_i += 1
+                last_flag_end_idx = arg_i
+                continue
+
+            if opt_name in spec.opt_val_long:
+                if subcmd == "push" and opt_name == "--force-with-lease":
+                    push_has_force_with_lease = True
+                arg_i += 1
+                last_flag_end_idx = arg_i
+                continue
+
+            if opt_name in spec.req_val_long:
+                if has_eq:
+                    arg_i += 1
+                else:
+                    if arg_i + 1 >= len(sub_args):
+                        raise ValueError(f"git {subcmd} flag {opt_name} requires a value")
+                    arg_i += 2
+                last_flag_end_idx = arg_i
+                continue
+
+            _raise_disallowed_git_long_flag(subcmd, a, spec)
+
+        if a.startswith("-") and len(a) > 1:
+            chars = a[1:]
+            if subcmd == "grep" and "O" in chars:
                 raise GatewayPermissionError(
-                    f"git flag not allowed: {a}",
-                    hint="Dangerous git flags (--force, --output, --no-index, --ext-diff, --git-dir, --file, etc.) are blocked.",
+                    f"git grep pager execution flag not allowed: {a}",
+                    hint="Flags -O and --open-files-in-pager can launch external programs and are blocked.",
                 )
-            if low == "-c" and subcmd not in ("switch", "branch", "commit", "diff", "show"):
-                raise GatewayPermissionError(
-                    f"git flag not allowed: {a}",
-                    hint="Config injection (-c) is blocked.",
-                )
-            if not a.startswith("--"):
-                if a == "-C" or a.startswith("-C"):
+            if spec.allow_numeric_short and chars.isdigit():
+                arg_i += 1
+                last_flag_end_idx = arg_i
+                continue
+
+            step = 1
+            ci = 0
+            while ci < len(chars):
+                ch = chars[ci]
+                if ch in spec.bool_short:
+                    if subcmd == "push" and ch == "d":
+                        push_has_delete = True
+                    if subcmd == "add" and ch in ("A", "u"):
+                        has_broad_add = True
+                    ci += 1
+                    continue
+
+                if ch in spec.opt_arg_short:
+                    rem_opt = chars[ci + 1 :]
+                    if rem_opt:
+                        if ch == "u" and subcmd in ("status", "commit"):
+                            if rem_opt in ("no", "normal", "all"):
+                                break
+                            if all(rc in spec.bool_short for rc in rem_opt):
+                                ci += 1
+                                continue
+                            raise GatewayPermissionError(
+                                f"git {subcmd} -u mode not allowed: {a}",
+                                hint="Allowed -u modes are -u, -uno, -unormal, -uall.",
+                            )
+                        if ch in ("U", "n", "j"):
+                            if rem_opt.isdigit():
+                                break
+                            if all(rc in spec.bool_short for rc in rem_opt):
+                                ci += 1
+                                continue
+                            raise GatewayPermissionError(
+                                f"git {subcmd} -{ch} requires an integer parameter: {a}",
+                                hint=f"Use -{ch}<digits> (e.g. -{ch}3).",
+                            )
+                        if not re.fullmatch(r"[A-Za-z0-9%.,/_-]{1,32}", rem_opt) or ".." in rem_opt:
+                            raise GatewayPermissionError(
+                                f"git {subcmd} -{ch} parameter not allowed: {a}",
+                                hint=f"Pass a simple similarity/dirstat parameter for -{ch}.",
+                            )
+                    break
+
+                if ch in spec.req_val_short:
+                    rem_val = chars[ci + 1 :]
+                    if rem_val:
+                        val = rem_val
+                        step = 1
+                    else:
+                        if arg_i + 1 >= len(sub_args):
+                            raise ValueError(f"git {subcmd} flag -{ch} requires a value")
+                        val = sub_args[arg_i + 1]
+                        step = 2
+                    if subcmd == "grep" and ch in ("A", "B", "C", "m") and not val.isdigit():
+                        raise GatewayPermissionError(
+                            f"git grep -{ch} requires a numeric count: {a}",
+                            hint="Pass a non-negative integer count (or put 'git -C <dir>' before the subcommand).",
+                        )
+                    if subcmd in ("log", "show", "reflog", "stash") and ch == "n" and not val.isdigit():
+                        raise GatewayPermissionError(
+                            f"git {subcmd} -n requires a numeric count: {val}",
+                            hint="Pass an integer count, e.g. ['-n', '5'].",
+                        )
+                    break
+
+                if ch == "C":
                     raise GatewayPermissionError(
                         f"git -C must precede the subcommand: {a}",
                         hint="Put -C <dir> before the git subcommand or use the 'cwd' field.",
                     )
-                if subcmd in ("commit", "merge", "stash", "tag") and a.startswith("-m") and len(a) > 2:
-                    continue
-                if subcmd in ("log", "show", "diff") and a.startswith(("-S", "-G")) and len(a) > 2:
-                    continue
-                if subcmd == "grep" and a.startswith("-e") and len(a) > 2:
-                    continue
-                short_chars = a[1:]
-                if subcmd == "grep" and "O" in short_chars:
-                    raise GatewayPermissionError(
-                        f"git grep pager execution flag not allowed: {a}",
-                        hint="Flags -O and --open-files-in-pager can launch external programs and are blocked.",
-                    )
-                if any(ch in short_chars for ch in ("f", "F", "D", "B")):
+                if ch == "c":
                     raise GatewayPermissionError(
                         f"git flag not allowed: {a}",
-                        hint="Destructive/force/file short flags (-f/-F/-D/-B) are blocked; use -d for safe branch deletion.",
+                        hint="Config injection (-c) is blocked.",
                     )
-                if subcmd == "push" and "d" in short_chars:
-                    push_has_delete = True
-                if subcmd == "add" and any(ch in short_chars for ch in ("A", "u")):
-                    has_broad_add = True
-                if value_skip_flags and (
-                    a in value_skip_flags
-                    or (subcmd in ("commit", "merge", "stash", "tag") and short_chars.endswith("m"))
-                ):
-                    skip_next = True
-            else:
-                if subcmd == "add" and low in ("--all", "--update"):
-                    has_broad_add = True
-                if a in value_skip_flags:
-                    skip_next = True
-        else:
-            non_flag_args.append(a)
+                valid_shorts = "".join(sorted(spec.bool_short | spec.opt_arg_short | spec.req_val_short))
+                hint_sh = (
+                    f"Allowed short flags for 'git {subcmd}': -{valid_shorts} (or use exact full long flags)."
+                    if valid_shorts
+                    else f"Short flags are not allowed for 'git {subcmd}'; use exact full long flags."
+                )
+                raise GatewayPermissionError(
+                    f"git short flag '-{ch}' not allowed for '{subcmd}': {a}",
+                    hint=hint_sh,
+                )
+
+            arg_i += step
+            last_flag_end_idx = arg_i
+            continue
+
+        non_flag_args.append(a)
+        arg_i += 1
 
     if subcmd == "push":
         # Block forced refspec '+' on main/master, --force-with-lease on main/master,
@@ -1452,9 +2576,11 @@ def _build_git_argv(
 
     is_ro_git = _is_tool_call_readonly("git", rest)
     if subcmd in ("diff", "show", "log"):
-        rest = [subcmd, "--no-ext-diff", "--no-textconv", *rest[1:]]
+        tail_args = rest[1:]
+        rest = [subcmd, *tail_args[:last_flag_end_idx], "--no-ext-diff", "--no-textconv", *tail_args[last_flag_end_idx:]]
     elif subcmd == "blame":
-        rest = [subcmd, "--no-textconv", *rest[1:]]
+        tail_args = rest[1:]
+        rest = [subcmd, *tail_args[:last_flag_end_idx], "--no-textconv", *tail_args[last_flag_end_idx:]]
     elif subcmd == "reflog":
         r_tail = rest[1:]
         first_reflog_op = ""
@@ -1472,9 +2598,25 @@ def _build_git_argv(
             )
         if is_ro_git:
             if r_tail and r_tail[0] == "show":
-                rest = ["reflog", "show", "--no-ext-diff", "--no-textconv", *r_tail[1:]]
+                show_tail = r_tail[1:]
+                adj_idx = max(0, last_flag_end_idx - 1)
+                rest = [
+                    "reflog",
+                    "show",
+                    *show_tail[:adj_idx],
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    *show_tail[adj_idx:],
+                ]
             elif not r_tail or r_tail[0].lower() not in ("exists", "list", "expire", "delete", "drop", "write"):
-                rest = ["reflog", "show", "--no-ext-diff", "--no-textconv", *r_tail]
+                rest = [
+                    "reflog",
+                    "show",
+                    *r_tail[:last_flag_end_idx],
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    *r_tail[last_flag_end_idx:],
+                ]
 
     git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
     if is_ro_git:
@@ -1706,6 +2848,125 @@ def filter_rg_sensitive_output(ctx: GatewayContext, cwd_resolved: Path, stdout_t
     return "".join(kept)
 
 
+def _check_long_flag_prefix(
+    tool_label: str,
+    raw_arg: str,
+    opt_low: str,
+    forbidden_set: collections.abc.Iterable[str],
+    jailed_set: collections.abc.Iterable[str],
+    val_set: collections.abc.Iterable[str],
+    *,
+    forbidden_hint: str,
+) -> None:
+    """
+    Block forbidden long flags and their prefixes, and require exact full spelling for
+    PathJailed / value-controlled long flags (defeats `argparse(allow_abbrev=True)`).
+    """
+    forbidden_long = tuple(fl for fl in forbidden_set if fl.startswith("--"))
+    controlled_long = {fl for fl in (*jailed_set, *val_set) if fl.startswith("--")}
+    if opt_low in forbidden_long:
+        raise GatewayPermissionError(f"{tool_label} flag not allowed: {raw_arg}", hint=forbidden_hint)
+    if opt_low not in controlled_long and any(fl.startswith(opt_low) for fl in forbidden_long):
+        raise GatewayPermissionError(f"{tool_label} flag not allowed: {raw_arg}", hint=forbidden_hint)
+    if opt_low not in controlled_long:
+        pref_matches = sorted(fl for fl in controlled_long if fl.startswith(opt_low))
+        if pref_matches:
+            sugg = ", ".join(pref_matches[:3])
+            raise GatewayPermissionError(
+                f"{tool_label} abbreviated flag not allowed: {raw_arg}",
+                hint=f"Use exact full flag spelling ({sugg}); abbreviated option prefixes are blocked.",
+            )
+
+
+def _scan_short_cluster(
+    ctx: GatewayContext,
+    *,
+    tool_label: str,
+    args: list[str],
+    idx: int,
+    cwd_resolved: Path,
+    forbidden_short: set[str] | frozenset[str] = frozenset(),
+    jailed_short: dict[str, tuple[bool, bool, bool]] | None = None,
+    val_short: set[str] | frozenset[str] = frozenset(),
+    custom_val_short: dict[str, Any] | None = None,
+    allowed_bool_short: set[str] | frozenset[str] | None = None,
+    strip_leading_eq_on_jailed: bool = False,
+    forbidden_hint: str = "",
+    effective_profile: str | None = None,
+    planned_files: frozenset[str] = frozenset(),
+    planned_dirs: frozenset[str] = frozenset(),
+    deferred_out: list[bool] | None = None,
+) -> int:
+    """
+    Left-to-right short-option cluster scanner (`-qp<mod>`, `-qo`, `-qc/out`, `-o/out`, `-ur`, `-qZ`).
+    Returns the `idx` step (`1` when value was attached or boolean-only, `2` when next arg consumed).
+    """
+    a = args[idx]
+    chars = a[1:]
+    jailed_map = jailed_short or {}
+    custom_map = custom_val_short or {}
+
+    for ci, ch in enumerate(chars):
+        if ch in forbidden_short:
+            raise GatewayPermissionError(
+                f"{tool_label} flag not allowed: {a}",
+                hint=forbidden_hint or f"Disallowed short option '-{ch}' in '{a}'.",
+            )
+        if ch in custom_map:
+            rem = chars[ci + 1 :]
+            if rem:
+                val = rem
+                step = 1
+            else:
+                if idx + 1 >= len(args):
+                    raise ValueError(f"{tool_label} flag -{ch} requires a value")
+                val = args[idx + 1]
+                step = 2
+            custom_map[ch](a, val, step)
+            return step
+        if ch in jailed_map:
+            for_w, must_ex, req_dir = jailed_map[ch]
+            rem = chars[ci + 1 :]
+            if rem:
+                val = rem[1:] if (strip_leading_eq_on_jailed and rem.startswith("=")) else rem
+                step = 1
+            else:
+                if idx + 1 >= len(args):
+                    raise ValueError(f"{tool_label} flag -{ch} requires a path")
+                val = args[idx + 1]
+                step = 2
+            _resolve_arg_with_overlay(
+                ctx,
+                val,
+                cwd_resolved,
+                for_write=for_w,
+                must_exist=must_ex,
+                require_dir=req_dir,
+                reject_links=True,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            )
+            return step
+        if ch in val_short:
+            rem = chars[ci + 1 :]
+            if rem:
+                return 1
+            if idx + 1 >= len(args):
+                raise ValueError(f"{tool_label} flag -{ch} requires a value")
+            return 2
+        if allowed_bool_short is not None and ch not in allowed_bool_short:
+            valid_s = "".join(
+                sorted(set(allowed_bool_short) | set(jailed_map.keys()) | set(val_short) | set(custom_map.keys()))
+            )
+            raise GatewayPermissionError(
+                f"{tool_label} flag not allowed: {a} (unknown/disallowed '-{ch}')",
+                hint=f"Allowed short flags for {tool_label}: -{valid_s}.",
+            )
+    return 1
+
+
 def _build_pytest_argv(
     ctx: GatewayContext,
     args: list[str],
@@ -1729,146 +2990,165 @@ def _build_pytest_argv(
         "--self-contained-html",
         "--debug",
     )
-    jailed_read_flags = ("-c", "--config-file", "--rootdir")
-    jailed_write_flags = ("--junitxml", "--junit-xml")
-    value_skip = {
-        "-k",
-        "-m",
+    jailed_read_long = ("--config-file", "--rootdir")
+    jailed_write_long = ("--junitxml", "--junit-xml")
+    val_long = {
         "--maxfail",
         "--tb",
         "--capture",
         "--show-capture",
         "--durations",
         "--durations-min",
-        "-n",
         "--dist",
         "--cov",
         "--timeout",
         "--color",
         "--verbosity",
+        "--import-mode",
+        "--rootdir",
     }
+    controlled_val_long = val_long | {"--plugins", "--cov-report"}
+    pt_forbidden_hint = (
+        "Config/plugin/output-path override flags (-o/--override-ini/--basetemp/--log-file/--html/--debug) "
+        "and their abbreviations are blocked."
+    )
+
+    for raw_a in args:
+        if raw_a.startswith("@"):
+            raise GatewayPermissionError(
+                f"pytest @response_file argument not allowed: {raw_a}",
+                hint="Arguments starting with '@' are parsed by argparse as external response files and are blocked (use cwd='@mount' for mounted folders).",
+            )
+
+    def _validate_pytest_plugin(raw_tok: str, val: str, step: int) -> None:
+        if not val.startswith("no:"):
+            disp = f"{raw_tok} {val}" if step == 2 else raw_tok
+            raise GatewayPermissionError(
+                f"pytest plugin loading not allowed: {disp}",
+                hint="Only disabling plugins via '-p no:<plugin>' is permitted.",
+            )
 
     idx = 0
+    after_dd = False
     while idx < len(args):
         a = args[idx]
-        low = a.lower()
-        if (
-            low == "-o"
-            or (low.startswith("-o") and not low.startswith("--"))
-            or any(low == fl or low.startswith(fl + "=") for fl in forbidden_long)
-        ):
-            raise GatewayPermissionError(
-                f"pytest flag not allowed: {a}",
-                hint="Config/plugin/output-path override flags (-o/--override-ini/--basetemp/--log-file/--html) are blocked.",
-            )
-        if (
-            low == "-p"
-            or (low.startswith("-p") and not low.startswith("--"))
-            or low == "--plugins"
-            or low.startswith("--plugins=")
-        ):
-            if low in ("-p", "--plugins"):
-                if idx + 1 >= len(args):
-                    raise ValueError(f"pytest flag {a} requires a value")
-                val = args[idx + 1]
-                if not val.startswith("no:"):
-                    raise GatewayPermissionError(
-                        f"pytest plugin loading not allowed: {a} {val}",
-                        hint="Only disabling plugins via '-p no:<plugin>' is permitted.",
-                    )
-                idx += 2
-                continue
-            val = a[2:] if low.startswith("-p") and not low.startswith("--") else a.split("=", 1)[1]
-            if not val.startswith("no:"):
-                raise GatewayPermissionError(
-                    f"pytest plugin loading not allowed: {a}",
-                    hint="Only disabling plugins via '-p no:<plugin>' is permitted.",
-                )
-            idx += 1
-            continue
-
-        matched_jailed = False
-        for fl in (*jailed_read_flags, *jailed_write_flags):
-            for_w = fl in jailed_write_flags
-            req_dir = fl == "--rootdir"
-            if low == fl:
-                if idx + 1 >= len(args):
-                    raise ValueError(f"pytest flag {a} requires a path")
-                _resolve_arg_with_overlay(
+        if after_dd:
+            file_part = a.split("::", 1)[0]
+            if file_part:
+                _resolve_relative_to_cwd(
                     ctx,
-                    args[idx + 1],
-                    cwd_resolved,
-                    for_write=for_w,
-                    must_exist=not for_w,
-                    require_dir=req_dir,
-                    reject_links=True,
-                    effective_profile=effective_profile,
-                    planned_files=planned_files,
-                    planned_dirs=planned_dirs,
-                    deferred_out=deferred_out,
-                )
-                idx += 2
-                matched_jailed = True
-                break
-            if low.startswith(fl + "="):
-                _resolve_arg_with_overlay(
-                    ctx,
-                    a.split("=", 1)[1],
-                    cwd_resolved,
-                    for_write=for_w,
-                    must_exist=not for_w,
-                    require_dir=req_dir,
-                    reject_links=True,
-                    effective_profile=effective_profile,
-                    planned_files=planned_files,
-                    planned_dirs=planned_dirs,
-                    deferred_out=deferred_out,
-                )
-                idx += 1
-                matched_jailed = True
-                break
-            if fl == "-c" and a.startswith("-c") and not a.startswith("--") and len(a) > 2:
-                _resolve_arg_with_overlay(
-                    ctx,
-                    a[2:],
+                    file_part,
                     cwd_resolved,
                     for_write=False,
-                    must_exist=True,
+                    must_exist=False,
+                    reject_links=bool(planned_files or planned_dirs),
+                    effective_profile=effective_profile,
+                )
+            idx += 1
+            continue
+        if a == "--":
+            after_dd = True
+            idx += 1
+            continue
+
+        if a.startswith("--"):
+            opt_name, has_eq, opt_val = a.partition("=")
+            opt_low = opt_name.lower()
+            _check_long_flag_prefix(
+                "pytest",
+                a,
+                opt_low,
+                forbidden_long,
+                (*jailed_read_long, *jailed_write_long),
+                controlled_val_long,
+                forbidden_hint=pt_forbidden_hint,
+            )
+            if opt_low == "--plugins":
+                if has_eq:
+                    _validate_pytest_plugin(a, opt_val, 1)
+                    idx += 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"pytest flag {a} requires a value")
+                    _validate_pytest_plugin(a, args[idx + 1], 2)
+                    idx += 2
+                continue
+
+            if opt_low in (*jailed_read_long, *jailed_write_long):
+                for_w = opt_low in jailed_write_long
+                req_dir = opt_low == "--rootdir"
+                if has_eq:
+                    p_val = opt_val
+                    step_j = 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"pytest flag {a} requires a path")
+                    p_val = args[idx + 1]
+                    step_j = 2
+                _resolve_arg_with_overlay(
+                    ctx,
+                    p_val,
+                    cwd_resolved,
+                    for_write=for_w,
+                    must_exist=not for_w,
+                    require_dir=req_dir,
                     reject_links=True,
                     effective_profile=effective_profile,
                     planned_files=planned_files,
                     planned_dirs=planned_dirs,
                     deferred_out=deferred_out,
                 )
-                idx += 1
-                matched_jailed = True
-                break
-        if matched_jailed:
-            continue
+                idx += step_j
+                continue
 
-        if low == "--cov-report" or low.startswith("--cov-report="):
-            if low == "--cov-report":
-                if idx + 1 >= len(args):
-                    raise ValueError("pytest flag --cov-report requires a value")
-                cov_val = args[idx + 1]
-                step_cov = 2
-            else:
-                cov_val = a.split("=", 1)[1]
-                step_cov = 1
-            if ":" in cov_val:
-                cov_target = cov_val.split(":", 1)[1].strip()
-                if cov_target:
-                    _resolve_relative_to_cwd(
-                        ctx, cov_target, cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
-                    )
-            idx += step_cov
-            continue
+            if opt_low == "--cov-report":
+                if has_eq:
+                    cov_val = opt_val
+                    step_cov = 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError("pytest flag --cov-report requires a value")
+                    cov_val = args[idx + 1]
+                    step_cov = 2
+                if ":" in cov_val:
+                    cov_target = cov_val.split(":", 1)[1].strip()
+                    if cov_target:
+                        _resolve_relative_to_cwd(
+                            ctx, cov_target, cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
+                        )
+                idx += step_cov
+                continue
 
-        if a in value_skip:
-            idx += 2
-            continue
-        if a.startswith("-"):
+            if opt_low in val_long:
+                if has_eq:
+                    idx += 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"pytest flag {a} requires a value")
+                    idx += 2
+                continue
+
             idx += 1
+            continue
+
+        if a.startswith("-") and len(a) > 1:
+            step_sh = _scan_short_cluster(
+                ctx,
+                tool_label="pytest",
+                args=args,
+                idx=idx,
+                cwd_resolved=cwd_resolved,
+                forbidden_short={"o"},
+                jailed_short={"c": (False, True, False)},
+                val_short={"k", "m", "n", "W", "r"},
+                custom_val_short={"p": _validate_pytest_plugin},
+                forbidden_hint=pt_forbidden_hint,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            )
+            idx += step_sh
             continue
 
         file_part = a.split("::", 1)[0]
@@ -1932,70 +3212,117 @@ def _build_python_check_argv(
         return [py_exe, "-I", "-m", "py_compile", *args[1:]]
 
     if sub == "ruff":
+        ruff_forbidden_long = ("--watch",)
         jailed_read = ("--config",)
-        jailed_write = ("--output-file", "-o", "--cache-dir")
+        jailed_write = ("--output-file", "--cache-dir")
         val_skip = {
-            "--select", "--ignore", "--extend-select", "--target-version",
-            "--line-length", "--output-format", "--exclude", "--stdin-filename",
+            "--select",
+            "--ignore",
+            "--extend-select",
+            "--target-version",
+            "--line-length",
+            "--output-format",
+            "--exclude",
+            "--stdin-filename",
         }
         ruff_sub = args[1] if (len(args) > 1 and not args[1].startswith("-")) else ""
         ruff_flags_low = {tok.lower().split("=", 1)[0] for tok in args[1:] if tok.startswith("-")}
         ruff_mutating = (
             (ruff_sub == "format" and "--check" not in ruff_flags_low and "--diff" not in ruff_flags_low)
-            or bool(ruff_flags_low & {"--fix", "--fix-only", "--unsafe-fixes"})
+            or bool(ruff_flags_low & {"--fix", "--fix-only", "--unsafe-fixes", "--add-noqa"})
         )
+        saw_ruff_target = False
         idx = 1
+        after_dd = False
         while idx < len(args):
             a = args[idx]
-            low = a.lower()
-            matched_j = False
-            for fl in (*jailed_read, *jailed_write):
-                for_w = fl in jailed_write
-                if low == fl:
-                    if idx + 1 >= len(args):
-                        raise ValueError(f"ruff flag {a} requires a path")
-                    _resolve_arg_with_overlay(
-                        ctx,
-                        args[idx + 1],
-                        cwd_resolved,
-                        for_write=for_w,
-                        must_exist=not for_w,
-                        reject_links=True,
-                        effective_profile=effective_profile,
-                        planned_files=planned_files,
-                        planned_dirs=planned_dirs,
-                        deferred_out=deferred_out,
-                    )
-                    idx += 2
-                    matched_j = True
-                    break
-                if low.startswith(fl + "="):
-                    _resolve_arg_with_overlay(
-                        ctx,
-                        a.split("=", 1)[1],
-                        cwd_resolved,
-                        for_write=for_w,
-                        must_exist=not for_w,
-                        reject_links=True,
-                        effective_profile=effective_profile,
-                        planned_files=planned_files,
-                        planned_dirs=planned_dirs,
-                        deferred_out=deferred_out,
-                    )
-                    idx += 1
-                    matched_j = True
-                    break
-            if matched_j:
-                continue
-            if low in val_skip:
-                idx += 2
-                continue
-            if a.startswith("-"):
+            if after_dd:
+                saw_ruff_target = True
+                _resolve_relative_to_cwd(
+                    ctx,
+                    a,
+                    cwd_resolved,
+                    for_write=ruff_mutating,
+                    must_exist=False,
+                    reject_links=(ruff_mutating or has_overlay),
+                    effective_profile=effective_profile,
+                )
                 idx += 1
                 continue
+            if a == "--":
+                after_dd = True
+                idx += 1
+                continue
+            if a.startswith("--"):
+                opt_name, has_eq, opt_val = a.partition("=")
+                opt_low = opt_name.lower()
+                _check_long_flag_prefix(
+                    "ruff",
+                    a,
+                    opt_low,
+                    ruff_forbidden_long,
+                    (*jailed_read, *jailed_write),
+                    val_skip,
+                    forbidden_hint="Flags like --watch and unjailed output/config abbreviations are blocked.",
+                )
+                if opt_low in (*jailed_read, *jailed_write):
+                    for_w = opt_low in jailed_write
+                    if has_eq:
+                        p_val = opt_val
+                        step_j = 1
+                    else:
+                        if idx + 1 >= len(args):
+                            raise ValueError(f"ruff flag {a} requires a path")
+                        p_val = args[idx + 1]
+                        step_j = 2
+                    _resolve_arg_with_overlay(
+                        ctx,
+                        p_val,
+                        cwd_resolved,
+                        for_write=for_w,
+                        must_exist=not for_w,
+                        reject_links=True,
+                        effective_profile=effective_profile,
+                        planned_files=planned_files,
+                        planned_dirs=planned_dirs,
+                        deferred_out=deferred_out,
+                    )
+                    idx += step_j
+                    continue
+                if opt_low in val_skip:
+                    if has_eq:
+                        idx += 1
+                    else:
+                        if idx + 1 >= len(args):
+                            raise ValueError(f"ruff flag {a} requires a value")
+                        idx += 2
+                    continue
+                idx += 1
+                continue
+
+            if a.startswith("-") and len(a) > 1:
+                step_sh = _scan_short_cluster(
+                    ctx,
+                    tool_label="ruff",
+                    args=args,
+                    idx=idx,
+                    cwd_resolved=cwd_resolved,
+                    forbidden_short={"w"},
+                    jailed_short={"o": (True, False, False)},
+                    strip_leading_eq_on_jailed=True,
+                    forbidden_hint="ruff --watch (-w) and outside -o/--output-file paths are blocked.",
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
+                )
+                idx += step_sh
+                continue
+
             if idx == 1 and a in ("check", "format", "rule", "linter", "version"):
                 idx += 1
                 continue
+            saw_ruff_target = True
             _resolve_relative_to_cwd(
                 ctx,
                 a,
@@ -2006,159 +3333,239 @@ def _build_python_check_argv(
                 effective_profile=effective_profile,
             )
             idx += 1
+        if ruff_mutating and not saw_ruff_target:
+            _resolve_relative_to_cwd(
+                ctx,
+                ".",
+                cwd_resolved,
+                for_write=True,
+                must_exist=False,
+                reject_links=True,
+                effective_profile=effective_profile,
+            )
         ruff_bin = cfg.find_executable_safe(("ruff.exe", "ruff") if os.name == "nt" else ("ruff",), exclude_dirs=(ws,))
         return [ruff_bin, *args[1:]] if ruff_bin else [py_exe, "-m", "ruff", *args[1:]]
 
     if sub == "mypy":
+        mypy_forbidden_long = ("--python-executable", "--shadow-file", "--install-types")
         jailed_read = ("--config-file", "--custom-typeshed-dir")
         jailed_write = (
-            "--cache-dir", "--html-report", "--xml-report", "--junit-xml",
-            "--txt-report", "--cobertura-xml-report", "--linecount-report",
-            "--export-types", "--any-exprs-report", "--linecoverage-report",
-            "--lineprecision-report", "--old-html-report", "--xslt-html-report", "--xslt-txt-report",
+            "--cache-dir",
+            "--html-report",
+            "--xml-report",
+            "--junit-xml",
+            "--txt-report",
+            "--cobertura-xml-report",
+            "--linecount-report",
+            "--export-types",
+            "--any-exprs-report",
+            "--linecoverage-report",
+            "--lineprecision-report",
+            "--old-html-report",
+            "--xslt-html-report",
+            "--xslt-txt-report",
         )
-        val_skip = {
-            "--python-version", "--platform", "--exclude", "--package", "-p",
-            "--module", "-m", "--follow-imports",
+        val_skip_long = {
+            "--python-version",
+            "--platform",
+            "--exclude",
+            "--package",
+            "--module",
+            "--follow-imports",
         }
+        mypy_forbidden_hint = "Flags --python-executable, --shadow-file, --install-types, and their abbreviations are blocked."
+
+        for raw_a in args[1:]:
+            if raw_a.startswith("@"):
+                raise GatewayPermissionError(
+                    f"mypy @response_file argument not allowed: {raw_a}",
+                    hint="Arguments starting with '@' are parsed by mypy as external response files and are blocked (use cwd='@mount' for mounted folders).",
+                )
+
         idx = 1
+        after_dd = False
         while idx < len(args):
             a = args[idx]
-            low = a.lower()
-            if low in ("--python-executable", "--shadow-file") or low.startswith(("--python-executable=", "--shadow-file=")):
-                raise GatewayPermissionError(
-                    f"mypy flag not allowed: {a}",
-                    hint="Flags --python-executable and --shadow-file are blocked.",
+            if after_dd:
+                _resolve_relative_to_cwd(
+                    ctx, a, cwd_resolved, for_write=False, must_exist=False, reject_links=has_overlay, effective_profile=effective_profile
                 )
-            matched_j = False
-            for fl in (*jailed_read, *jailed_write):
-                for_w = fl in jailed_write
-                req_dir = fl == "--custom-typeshed-dir"
-                if low == fl:
-                    if idx + 1 >= len(args):
-                        raise ValueError(f"mypy flag {a} requires a path")
-                    _resolve_arg_with_overlay(
-                        ctx,
-                        args[idx + 1],
-                        cwd_resolved,
-                        for_write=for_w,
-                        must_exist=not for_w,
-                        require_dir=req_dir,
-                        reject_links=True,
-                        effective_profile=effective_profile,
-                        planned_files=planned_files,
-                        planned_dirs=planned_dirs,
-                        deferred_out=deferred_out,
-                    )
-                    idx += 2
-                    matched_j = True
-                    break
-                if low.startswith(fl + "="):
-                    _resolve_arg_with_overlay(
-                        ctx,
-                        a.split("=", 1)[1],
-                        cwd_resolved,
-                        for_write=for_w,
-                        must_exist=not for_w,
-                        require_dir=req_dir,
-                        reject_links=True,
-                        effective_profile=effective_profile,
-                        planned_files=planned_files,
-                        planned_dirs=planned_dirs,
-                        deferred_out=deferred_out,
-                    )
-                    idx += 1
-                    matched_j = True
-                    break
-            if matched_j:
-                continue
-            if low in val_skip:
-                idx += 2
-                continue
-            if a.startswith("-"):
                 idx += 1
                 continue
+            if a == "--":
+                after_dd = True
+                idx += 1
+                continue
+            if a.startswith("--"):
+                opt_name, has_eq, opt_val = a.partition("=")
+                opt_low = opt_name.lower()
+                _check_long_flag_prefix(
+                    "mypy",
+                    a,
+                    opt_low,
+                    mypy_forbidden_long,
+                    (*jailed_read, *jailed_write),
+                    val_skip_long,
+                    forbidden_hint=mypy_forbidden_hint,
+                )
+                if opt_low in (*jailed_read, *jailed_write):
+                    for_w = opt_low in jailed_write
+                    req_dir = opt_low == "--custom-typeshed-dir"
+                    if has_eq:
+                        p_val = opt_val
+                        step_j = 1
+                    else:
+                        if idx + 1 >= len(args):
+                            raise ValueError(f"mypy flag {a} requires a path")
+                        p_val = args[idx + 1]
+                        step_j = 2
+                    _resolve_arg_with_overlay(
+                        ctx,
+                        p_val,
+                        cwd_resolved,
+                        for_write=for_w,
+                        must_exist=not for_w,
+                        require_dir=req_dir,
+                        reject_links=True,
+                        effective_profile=effective_profile,
+                        planned_files=planned_files,
+                        planned_dirs=planned_dirs,
+                        deferred_out=deferred_out,
+                    )
+                    idx += step_j
+                    continue
+                if opt_low in val_skip_long:
+                    if has_eq:
+                        idx += 1
+                    else:
+                        if idx + 1 >= len(args):
+                            raise ValueError(f"mypy flag {a} requires a value")
+                        idx += 2
+                    continue
+                idx += 1
+                continue
+
+            if a.startswith("-") and len(a) > 1:
+                step_sh = _scan_short_cluster(
+                    ctx,
+                    tool_label="mypy",
+                    args=args,
+                    idx=idx,
+                    cwd_resolved=cwd_resolved,
+                    val_short={"p", "m", "c"},
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
+                )
+                idx += step_sh
+                continue
+
             _resolve_relative_to_cwd(
-                ctx, a, cwd_resolved, for_write=False, must_exist=False, reject_links=has_overlay
+                ctx, a, cwd_resolved, for_write=False, must_exist=False, reject_links=has_overlay, effective_profile=effective_profile
             )
             idx += 1
         mypy_bin = cfg.find_executable_safe(("mypy.exe", "mypy") if os.name == "nt" else ("mypy",), exclude_dirs=(ws,))
         return [mypy_bin, *args[1:]] if mypy_bin else [py_exe, "-m", "mypy", *args[1:]]
 
-    # unittest: keep project sys.path while jailing -s/--start-directory and -t/--top-level-directory
-    dir_flags = ("-s", "--start-directory", "-t", "--top-level-directory")
-    val_flags = ("-p", "--pattern", "-k", "--durations")
+    # unittest: exact positive flag allowlist + short-flag cluster scanner
+    ut_bool_long = frozenset({"--verbose", "--quiet", "--locals", "--failfast", "--catch", "--buffer"})
+    ut_dir_long = frozenset({"--start-directory", "--top-level-directory"})
+    ut_val_long = frozenset({"--pattern", "--durations"})
+    ut_all_long = sorted(ut_bool_long | ut_dir_long | ut_val_long)
+
     idx = 1
+    after_dd = False
     while idx < len(args):
         a = args[idx]
-        matched_dir = False
-        for fl in dir_flags:
-            if a == fl:
-                if idx + 1 >= len(args):
-                    raise ValueError(f"unittest flag {a} requires a directory")
-                _resolve_arg_with_overlay(
-                    ctx,
-                    args[idx + 1],
-                    cwd_resolved,
-                    for_write=False,
-                    must_exist=True,
-                    require_dir=True,
-                    reject_links=True,
-                    effective_profile=effective_profile,
-                    planned_files=planned_files,
-                    planned_dirs=planned_dirs,
-                    deferred_out=deferred_out,
+        if after_dd:
+            if "/" in a or "\\" in a or ".." in a.replace("\\", "/").split("/") or ":" in a or a.endswith(".py"):
+                _resolve_relative_to_cwd(
+                    ctx, a, cwd_resolved, for_write=False, must_exist=False, reject_links=has_overlay, effective_profile=effective_profile
                 )
-                idx += 2
-                matched_dir = True
-                break
-            if a.startswith(fl + "="):
-                _resolve_arg_with_overlay(
-                    ctx,
-                    a.split("=", 1)[1],
-                    cwd_resolved,
-                    for_write=False,
-                    must_exist=True,
-                    require_dir=True,
-                    reject_links=True,
-                    effective_profile=effective_profile,
-                    planned_files=planned_files,
-                    planned_dirs=planned_dirs,
-                    deferred_out=deferred_out,
-                )
-                idx += 1
-                matched_dir = True
-                break
-            if len(fl) == 2 and a.startswith(fl) and not a.startswith("--") and len(a) > 2:
-                _resolve_arg_with_overlay(
-                    ctx,
-                    a[2:],
-                    cwd_resolved,
-                    for_write=False,
-                    must_exist=True,
-                    require_dir=True,
-                    reject_links=True,
-                    effective_profile=effective_profile,
-                    planned_files=planned_files,
-                    planned_dirs=planned_dirs,
-                    deferred_out=deferred_out,
-                )
-                idx += 1
-                matched_dir = True
-                break
-        if matched_dir:
-            continue
-        if a in val_flags:
-            idx += 2
-            continue
-        if a.startswith("-"):
             idx += 1
             continue
+        if a == "--":
+            after_dd = True
+            idx += 1
+            continue
+        if a.startswith("--"):
+            opt_name, has_eq, opt_val = a.partition("=")
+            if opt_name in ut_bool_long:
+                if has_eq:
+                    raise GatewayPermissionError(
+                        f"unittest flag '{opt_name}' does not take '=value': {a}",
+                        hint=f"Pass '{opt_name}' without '=value'.",
+                    )
+                idx += 1
+                continue
+            if opt_name in ut_dir_long:
+                if has_eq:
+                    d_val = opt_val
+                    step_d = 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"unittest flag {a} requires a directory")
+                    d_val = args[idx + 1]
+                    step_d = 2
+                _resolve_arg_with_overlay(
+                    ctx,
+                    d_val,
+                    cwd_resolved,
+                    for_write=False,
+                    must_exist=True,
+                    require_dir=True,
+                    reject_links=True,
+                    effective_profile=effective_profile,
+                    planned_files=planned_files,
+                    planned_dirs=planned_dirs,
+                    deferred_out=deferred_out,
+                )
+                idx += step_d
+                continue
+            if opt_name in ut_val_long:
+                if has_eq:
+                    idx += 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"unittest flag {a} requires a value")
+                    idx += 2
+                continue
+            sugg = [fl for fl in ut_all_long if fl.startswith(opt_name.lower())]
+            sugg_hint = f" Did you mean: {', '.join(sugg)}?" if sugg else ""
+            raise GatewayPermissionError(
+                f"unittest flag not allowed: {a}",
+                hint=f"Allowed unittest long flags (exact full spelling required): {', '.join(ut_all_long)}.{sugg_hint}",
+            )
+
+        if a.startswith("-") and len(a) > 1:
+            step_sh = _scan_short_cluster(
+                ctx,
+                tool_label="unittest",
+                args=args,
+                idx=idx,
+                cwd_resolved=cwd_resolved,
+                jailed_short={"s": (False, True, True), "t": (False, True, True)},
+                val_short={"p", "k"},
+                allowed_bool_short=frozenset("vqfcb"),
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            )
+            idx += step_sh
+            continue
+
+        if a == "-":
+            raise GatewayPermissionError(
+                "unittest '-' argument not allowed",
+                hint="Pass a test module/path or 'discover' subcommand.",
+            )
         if a != "discover" and (
             "/" in a or "\\" in a or ".." in a.replace("\\", "/").split("/") or ":" in a or a.endswith(".py")
         ):
             _resolve_relative_to_cwd(
-                ctx, a, cwd_resolved, for_write=False, must_exist=False, reject_links=has_overlay
+                ctx, a, cwd_resolved, for_write=False, must_exist=False, reject_links=has_overlay, effective_profile=effective_profile
             )
         idx += 1
     return [py_exe, "-m", *args]
@@ -2247,24 +3654,22 @@ def _build_npm_bun_argv(
         return [npm_bin, *sub_argv]
 
     # bun_test
-    bun_forbidden = (
+    bun_forbidden_long = (
         "--cwd",
         "--preload",
-        "-r",
         "--config",
-        "-c",
         "--env-file",
         "--inspect",
         "--inspect-brk",
         "--inspect-wait",
         "--watch",
         "--hot",
-        "-e",
         "--eval",
         "--print",
     )
     bun_jailed_write = ("--junit-outfile", "--coverage-dir")
-    bun_val_skip = {"-t", "--test-name-pattern", "--timeout", "--rerun-each", "--concurrency", "--bail", "--reporter"}
+    bun_val_long = {"--test-name-pattern", "--timeout", "--rerun-each", "--concurrency", "--bail", "--reporter"}
+    bun_forbidden_hint = "Flags like --cwd, --preload (-r), --config (-c), --env-file, --inspect, --watch, --hot, and --eval (-e) are blocked."
 
     idx = 0
     after_dd = False
@@ -2277,40 +3682,65 @@ def _build_npm_bun_argv(
             after_dd = True
             idx += 1
             continue
-        low = a.lower()
-        for fl in bun_forbidden:
-            if low == fl or low.startswith(fl + "=") or (len(fl) == 2 and low.startswith(fl) and not low.startswith("--")):
-                raise GatewayPermissionError(
-                    f"bun flag not allowed: {a}",
-                    hint="Flags like --cwd, --preload, --config, --env-file, --inspect, --watch, and --hot are blocked.",
-                )
-        matched_w = False
-        for fl in bun_jailed_write:
-            if low == fl:
-                if idx + 1 >= len(extra):
-                    raise ValueError(f"bun flag {a} requires a path")
+        if a.startswith("--"):
+            opt_name, has_eq, opt_val = a.partition("=")
+            opt_low = opt_name.lower()
+            _check_long_flag_prefix(
+                "bun",
+                a,
+                opt_low,
+                bun_forbidden_long,
+                bun_jailed_write,
+                bun_val_long,
+                forbidden_hint=bun_forbidden_hint,
+            )
+            if opt_low in bun_jailed_write:
+                if has_eq:
+                    p_val = opt_val
+                    step_w = 1
+                else:
+                    if idx + 1 >= len(extra):
+                        raise ValueError(f"bun flag {a} requires a path")
+                    p_val = extra[idx + 1]
+                    step_w = 2
                 _resolve_relative_to_cwd(
-                    ctx, extra[idx + 1], cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
+                    ctx, p_val, cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
                 )
-                idx += 2
-                matched_w = True
-                break
-            if low.startswith(fl + "="):
-                _resolve_relative_to_cwd(
-                    ctx, a.split("=", 1)[1], cwd_resolved, for_write=True, must_exist=False, effective_profile=effective_profile
-                )
-                idx += 1
-                matched_w = True
-                break
-        if matched_w:
+                idx += step_w
+                continue
+            if opt_low in bun_val_long:
+                if has_eq:
+                    idx += 1
+                else:
+                    if idx + 1 >= len(extra):
+                        raise ValueError(f"bun flag {a} requires a value")
+                    idx += 2
+                continue
+            idx += 1
             continue
-        if a in bun_val_skip:
-            idx += 2
+
+        if a.startswith("-") and len(a) > 1:
+            step_sh = _scan_short_cluster(
+                ctx,
+                tool_label="bun",
+                args=extra,
+                idx=idx,
+                cwd_resolved=cwd_resolved,
+                forbidden_short={"r", "c", "e"},
+                val_short={"t"},
+                forbidden_hint=bun_forbidden_hint,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            )
+            idx += step_sh
             continue
+
         if not a.startswith("-") and (
             "/" in a or "\\" in a or ".." in a.replace("\\", "/").split("/") or ":" in a or a.startswith(("/", "\\"))
         ):
-            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=False)
+            _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=False, effective_profile=effective_profile)
         idx += 1
 
     bun_bin = cfg.find_executable_safe(("bun.exe", "bun") if os.name == "nt" else ("bun",), exclude_dirs=(ws,))
@@ -2447,8 +3877,22 @@ def _build_cargo_argv(
             "cargo_check requires args[0] in {'check', 'test', 'clippy', 'build'}",
             hint="Use args[0] in {'check', 'test', 'clippy', 'build'}.",
         )
-    forbidden = ("--config", "-Z", "--artifact-dir", "--out-dir")
+    forbidden_long = ("--config", "--artifact-dir", "--out-dir")
     jailed = ("--manifest-path", "--target-dir")
+    cargo_val_long = {
+        "--package",
+        "--bin",
+        "--example",
+        "--test",
+        "--bench",
+        "--features",
+        "--profile",
+        "--target",
+        "--jobs",
+        "--color",
+        "--message-format",
+    }
+    cargo_forbidden_hint = "Flags --config, -Z, -C, --artifact-dir, --out-dir, and their abbreviations are blocked."
     idx = 1
     after_dd = False
     while idx < len(args):
@@ -2460,22 +3904,32 @@ def _build_cargo_argv(
             after_dd = True
             idx += 1
             continue
-        for fl in forbidden:
-            if a == fl or a.startswith(fl + "=") or (fl == "-Z" and a.startswith("-Z")):
-                raise GatewayPermissionError(
-                    f"cargo flag not allowed: {a}",
-                    hint="Flags --config, -Z, --artifact-dir, and --out-dir are blocked.",
-                )
-        matched_j = False
-        for fl in jailed:
-            for_w = fl == "--target-dir"
-            must_ex = fl == "--manifest-path"
-            if a == fl:
-                if idx + 1 >= len(args):
-                    raise ValueError(f"cargo flag {a} requires a path")
+        if a.startswith("--"):
+            opt_name, has_eq, opt_val = a.partition("=")
+            opt_low = opt_name.lower()
+            _check_long_flag_prefix(
+                "cargo",
+                a,
+                opt_low,
+                forbidden_long,
+                jailed,
+                cargo_val_long,
+                forbidden_hint=cargo_forbidden_hint,
+            )
+            if opt_low in jailed:
+                for_w = opt_low == "--target-dir"
+                must_ex = opt_low == "--manifest-path"
+                if has_eq:
+                    p_val = opt_val
+                    step_j = 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"cargo flag {a} requires a path")
+                    p_val = args[idx + 1]
+                    step_j = 2
                 _resolve_arg_with_overlay(
                     ctx,
-                    args[idx + 1],
+                    p_val,
                     cwd_resolved,
                     for_write=for_w,
                     must_exist=must_ex,
@@ -2485,27 +3939,37 @@ def _build_cargo_argv(
                     planned_dirs=planned_dirs,
                     deferred_out=deferred_out,
                 )
-                idx += 2
-                matched_j = True
-                break
-            if a.startswith(fl + "="):
-                _resolve_arg_with_overlay(
-                    ctx,
-                    a.split("=", 1)[1],
-                    cwd_resolved,
-                    for_write=for_w,
-                    must_exist=must_ex,
-                    reject_links=True,
-                    effective_profile=effective_profile,
-                    planned_files=planned_files,
-                    planned_dirs=planned_dirs,
-                    deferred_out=deferred_out,
-                )
-                idx += 1
-                matched_j = True
-                break
-        if matched_j:
+                idx += step_j
+                continue
+            if opt_low in cargo_val_long:
+                if has_eq:
+                    idx += 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"cargo flag {a} requires a value")
+                    idx += 2
+                continue
+            idx += 1
             continue
+
+        if a.startswith("-") and len(a) > 1:
+            step_sh = _scan_short_cluster(
+                ctx,
+                tool_label="cargo",
+                args=args,
+                idx=idx,
+                cwd_resolved=cwd_resolved,
+                forbidden_short={"Z", "C"},
+                val_short={"p", "j", "F"},
+                forbidden_hint=cargo_forbidden_hint,
+                effective_profile=effective_profile,
+                planned_files=planned_files,
+                planned_dirs=planned_dirs,
+                deferred_out=deferred_out,
+            )
+            idx += step_sh
+            continue
+
         idx += 1
 
     cargo_bin = _find_safe_exec(ctx, ("cargo.exe", "cargo") if os.name == "nt" else ("cargo",), "cargo")

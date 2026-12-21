@@ -8,7 +8,7 @@
 
 **English** | [简体中文](https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh.md) | [繁體中文](https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh-TW.md) | [日本語](https://github.com/mingzi206-gh/GemBridge/blob/main/README_ja.md) | [Español](https://github.com/mingzi206-gh/GemBridge/blob/main/README_es.md) | [한국어](https://github.com/mingzi206-gh/GemBridge/blob/main/README_ko.md) | [Security Policy](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) | [Changelog](https://github.com/mingzi206-gh/GemBridge/blob/main/CHANGELOG.md)
 
-GemBridge lets cloud AI web clients like **Gemini Web**, **Claude Web**, and **Meta Muse** read, edit, and test your local repositories safely over HTTPS, even without a desktop app. It runs on Python 3.11+ with two core dependencies, automatic file snapshots with 1-click rollback, and a local control console at `http://127.0.0.1:8787/ui`.
+GemBridge lets cloud AI web clients like **Gemini Web**, **Claude Web**, and **Meta Muse** read, edit, and test your local repositories safely over HTTPS, and hand off seamlessly with local coding agents. It runs on Python 3.11+ with two core dependencies, automatic file snapshots with 1-click rollback, and a local control console at `http://127.0.0.1:8787/ui`.
 
 ![GemBridge Demo: 6-language /ui, 2-min OAuth pairing code, live permission hot-switch, unified Local + Remote HTTP MCP Hub, and snapshot diff rollback](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
 
@@ -20,7 +20,7 @@ Requires Python 3.11+ and an HTTPS endpoint for cloud clients ([cloudflared](htt
 uvx gembridge up
 ```
 
-First run opens the loopback `/ui` Setup Wizard in your browser automatically to pick a workspace and security profile (pass `--no-open` to skip; see [CLI Reference](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md) for all flags).
+First run opens the loopback `/ui` Setup Wizard in your browser automatically to pick a workspace (or skip folder selection for Pure MCP Hub Router mode) and security profile (pass `--no-open` to skip; see [CLI Reference](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md) for all flags).
 
 Need read-only audit mode? Run `uvx gembridge up --workspace /path/to/code --read-only`. For daily use or OS background services, install persistently with `pip install gembridge` (optional `pip install "gembridge[office]"` for `.xlsx`/`.docx`/`.pdf`).
 
@@ -34,12 +34,22 @@ Need read-only audit mode? Run `uvx gembridge up --workspace /path/to/code --rea
 
 ## Why GemBridge
 
-- **Native Remote MCP (`/mcp`)**: Streamable HTTP for Gemini Web MCP, Claude Web, and Meta Muse via Tailscale Funnel, `cloudflared`, or custom HTTPS proxies.
-- **OAuth 2.1 + Pairing Codes**: 2-min one-time pairing codes, PKCE, and RFC 7591 confidential DCR keep your master token off browser forms.
-- **Loopback-Only Console (`/ui`)**: Local control panel returns `404` on any proxy request, with opt-in token-gated `--ui-lan` mode for headless Linux.
-- **Profiles & Snapshots**: Live-switch `power`, `standard`, and `readonly` profiles or `/mcp/ro`, backed by pre-mutation snapshots, diff rollback, and secret redaction.
-- **Unified MCP Hub**: Aggregate local `stdio` servers and remote HTTP MCPs (plus multi-device federation) with `direct`/`catalog` routing and SWR tool refresh.
-- **Gemini Web Extras**: Built-in vision/OS OCR fallback for stripped `ImageContent`, ambient rules/skills loading, persistent SQLite memory, and multi-client collaboration board.
+- **Web-AI <-> Local Coding Agent Zero-Loss Handoff**: Plan or audit in **Gemini / Claude Web** and execute in **Claude Code, Codex, OpenCode, Cursor, or Antigravity** via one shared board (`collab_board`), advisory file leases, and live Git verification.
+- **Native Remote MCP (`/mcp`) & OAuth 2.1**: Streamable HTTP for Gemini Web, Claude Web, and Meta Muse via Tailscale Funnel, `cloudflared`, or custom HTTPS proxies, protected by 2-min one-time pairing codes and PKCE.
+- **Loopback-Only Console (`/ui`)**: Local 6-language control panel returns `404` on any proxy request, with opt-in token-gated `--ui-lan` mode for headless Linux.
+- **Profiles, Snapshots & Redaction**: Live-switch `power`, `standard`, and `readonly` profiles or `/mcp/ro`, backed by pre-mutation snapshots, 1-click diff rollback, and 32-pattern secret redaction.
+- **Unified MCP Hub & Pure Router Mode**: Aggregate local `stdio` servers and remote HTTP MCPs (plus multi-device federation and 1-click folderless Hub-only routing) with `direct`/`catalog` modes, 1-RTT batch calls, and SWR refresh.
+- **Gemini Web Extras**: Built-in 1-RTT visual readback and vision/OS OCR fallback for stripped `ImageContent`, progressive rules/skills loading, and persistent SQLite FTS5 memory.
+
+<details>
+<summary><strong>Already using Gemini Desktop App or GitHub Web integration? Why GemBridge?</strong></summary>
+
+- **Uncommitted dirty working tree & real local runners**: Inspect live `git diff` edits and run local test/build suites (`pytest`, `npm`, `cargo`, dev servers) before committing or pushing.
+- **Cross-vendor Web-AI <-> Local Coding Agent handoff**: Coordinate Gemini / Claude Web planning and independent diff verification with Claude Code, Codex, OpenCode, Cursor, or Antigravity on one shared board.
+- **Multi-machine MCP Hub & pure router mode**: Bridge local `stdio` and remote GPU/VPS/NAS HTTP MCP servers behind one endpoint, or run as a folderless Pure MCP Hub Router in 1 click.
+- **32-pattern secret redaction & 1-click snapshot rollback**: Pre-mutation checkpoints, PathJail secret exclusions, and browser-native HTTPS support across Google Workspace accounts and all regions.
+
+</details>
 
 ## Permission profiles
 
@@ -54,51 +64,49 @@ Switch profiles live in `/ui` without restarting (core ships 2 dependencies: `st
 > [!WARNING]
 > **Security & Provider Policy**: Connecting Gemini or any cloud client to GemBridge does not change provider terms, quotas, or abuse protections; respect limit/`429` signals and never rotate accounts or API keys to combine allowances.
 > Start with least privilege (`/mcp/ro` or `gembridge pair --read-only`), treat your master token as local shell access (never commit `gateway.env`), and use **Pause writes** (`423 Locked`) or `gembridge rotate-token` if exposed.
-> Guardrails protect against accidental drift and are not a multi-tenant VM; read [`SECURITY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) and [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md) before running scheduled, unattended, or multi-client workloads.
+> Guardrails protect against accidental drift and are not a multi-tenant VM; read [`SECURITY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md), [`docs/SECURITY-AND-LIMITS.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/SECURITY-AND-LIMITS.md), and [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md) before running scheduled, unattended, or multi-client workloads.
 
 <details>
-<summary><strong>IDE & CLI client config snippets (Claude Code, Cursor, VS Code, Gemini CLI)</strong></summary>
+<summary><strong>IDE & CLI client config snippets (Claude Code, Codex CLI, OpenCode, Cursor, VS Code, Gemini CLI)</strong></summary>
 
 Replace `https://YOUR-HOST/mcp` with your tunnel or tailnet URL (or `/mcp/ro` for read-only). OAuth 2.1 clients can omit `headers` and sign in with `gembridge pair`. For **Gemini macOS Local MCP**, see [`examples/gemini-macos/README.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/examples/gemini-macos/README.md).
 
 **Claude Code** (`.mcp.json`, or run `claude mcp add --transport http gembridge https://YOUR-HOST/mcp`):
 
 ```json
-{
-  "mcpServers": {
-    "gembridge": { "type": "http", "url": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer ${TASK_GATEWAY_TOKEN}" } }
-  }
-}
+{ "mcpServers": { "gembridge": { "type": "http", "url": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer ${TASK_GATEWAY_TOKEN}" } } } }
+```
+
+**Codex CLI** (`~/.codex/config.toml`, or run `codex mcp add gembridge --url https://YOUR-HOST/mcp --bearer-token-env-var TASK_GATEWAY_TOKEN`):
+
+```toml
+[mcp_servers.gembridge]
+url = "https://YOUR-HOST/mcp"
+bearer_token_env_var = "TASK_GATEWAY_TOKEN"
+```
+
+**OpenCode** (`opencode.json`, or omit `"oauth": false` and `"headers"` for automatic OAuth 2.1):
+
+```json
+{ "$schema": "https://opencode.ai/config.json", "mcp": { "servers": { "gembridge": { "type": "remote", "url": "https://YOUR-HOST/mcp", "oauth": false, "headers": { "Authorization": "Bearer {env:TASK_GATEWAY_TOKEN}" } } } } }
 ```
 
 **Cursor** (`.cursor/mcp.json`):
 
 ```json
-{
-  "mcpServers": {
-    "gembridge": { "url": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer ${env:TASK_GATEWAY_TOKEN}" } }
-  }
-}
+{ "mcpServers": { "gembridge": { "url": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer ${env:TASK_GATEWAY_TOKEN}" } } } }
 ```
 
 **VS Code / Copilot** (`.vscode/mcp.json`, OAuth 2.1 automatic):
 
 ```json
-{
-  "servers": {
-    "gembridge": { "type": "http", "url": "https://YOUR-HOST/mcp" }
-  }
-}
+{ "servers": { "gembridge": { "type": "http", "url": "https://YOUR-HOST/mcp" } } }
 ```
 
 **Gemini CLI** (`.gemini/settings.json`, Streamable HTTP via `httpUrl`):
 
 ```json
-{
-  "mcpServers": {
-    "gembridge": { "httpUrl": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer $TASK_GATEWAY_TOKEN" }, "trust": true }
-  }
-}
+{ "mcpServers": { "gembridge": { "httpUrl": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer $TASK_GATEWAY_TOKEN" }, "trust": true } } }
 ```
 
 Client-side auto-approval: Claude Code `permissions.allow: ["mcp__gembridge__*"]`, Cursor Auto-Run / MCP allowlist, VS Code `chat.tools.autoApprove`, Gemini CLI `"trust": true`.
@@ -107,9 +115,10 @@ Client-side auto-approval: Claude Code `permissions.allow: ["mcp__gembridge__*"]
 
 ## Documentation
 
-- [`docs/CLI-REFERENCE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md): All 10 CLI subcommands, `--no-open`, `--public-url`, `[office]` extra, OS background services, and verification commands.
-- [`docs/CONFIGURATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CONFIGURATION.md): Full `gateway.env` reference, opt-in flags, ambient project rules/trust gate/`@skill:` mounts, and vision/OCR fallback settings.
-- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md): `@Gembridge` activation, 2-step popup guide, Chat vs Task mode, `ImageContent` fallbacks, mid-chat reconnect & context dedup tips, and legacy `local-architect` skill notes.
+- [`docs/CLI-REFERENCE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md): All 10 CLI subcommands, Pure MCP Hub Router mode (`--hub-only`), `--no-open`, `--public-url`, `[office]` extra, and OS background services.
+- [`docs/CONFIGURATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CONFIGURATION.md): Full `gateway.env` reference, `TASK_GATEWAY_HUB_ONLY`, opt-in guardrails, ambient project rules/trust gate/`@skill:` mounts, and vision/OCR fallback settings.
+- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md): `@Gembridge` activation, Gemini Web <-> Local Coding Agent handoff, 1-RTT speedups, `ImageContent` fallbacks, and Desktop App FAQ.
+- [`docs/SECURITY-AND-LIMITS.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/SECURITY-AND-LIMITS.md): Authoritative security contract covering profiles, PathJail & positive CLI allowlists, 32-pattern redaction, 2-tier SSRF multi-IP guard, `/ui` proxy `404`, and hard payload/LRU bounds.
 - [`docs/ARCHITECTURE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/ARCHITECTURE.md): System diagram, endpoint/trust boundaries, quota/speed engineering, and internal module map (see also [`CONTRIBUTING.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/CONTRIBUTING.md)).
 - [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md): Cloud provider terms, safe-use rules, concurrency limits, and account protection guidance.
 - [`docs/MULTI-DEVICE-FEDERATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/MULTI-DEVICE-FEDERATION.md): Mount another machine's GemBridge `/mcp` or `/mcp/ro` over Tailscale or LAN via MCP Hub.

@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -32,9 +33,15 @@ from . import config as cfg
 from . import local_ui
 from . import mcp_server
 from . import office_ops
+from . import project_identity
 from . import vision_bridge
-from .context import GatewayContext
-from .exec_policy import _find_rg_exec
+from .context import _UNSET, GatewayContext
+from .exec_policy import (
+    _find_rg_exec,
+    _find_safe_exec,
+    _safe_subprocess_env,
+    build_readonly_git_prefix,
+)
 from .file_ops import _checkpoint_target_paths, _get_shell_dialect, _spec_collect_hub
 from .jobs_store import _cancel_job_by_id, _db_exec, _ui_get_job_output
 from .oauth_server import normalize_grant_profile
@@ -212,6 +219,31 @@ def _parse_config_bool(raw: Any, field: str) -> bool:
     raise ValueError(f"{field} must be a boolean")
 
 
+def _resolve_saved_workspace(ctx: GatewayContext, snap: dict[str, Any]) -> Path | None:
+    """Resolve real configured workspace path from `gateway.env` or runtime memory (never `home_dir` / `hub_empty_workspace`)."""
+    if ctx.env_file.is_file():
+        env_map = cfg.parse_env_file(ctx.env_file)
+        raw_env_ws = (
+            env_map.get("TASK_GATEWAY_WORKSPACE_ROOT", "").strip()
+            or env_map.get("LSM_WORKSPACE_ROOT", "").strip()
+        )
+        if cfg.is_real_saved_workspace(raw_env_ws, ctx.home_dir):
+            return Path(raw_env_ws).expanduser().resolve()
+    mem_saved = snap.get("saved_workspace_root")
+    if mem_saved is not None and cfg.is_real_saved_workspace(mem_saved, ctx.home_dir):
+        return Path(mem_saved).expanduser().resolve()
+    return None
+
+
+def _clear_overview_caches(ctx: GatewayContext) -> None:
+    with ctx.overview_cache_lock:
+        ctx._native_overview_cache.clear()
+        hub_cache = getattr(ctx, "_hub_overview_cache", None)
+        if isinstance(hub_cache, dict):
+            hub_cache.clear()
+        setattr(ctx, "_git_overview_cache", None)
+
+
 def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Config payload must be an object")
@@ -220,6 +252,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         snap = ctx.runtime.snapshot()
         env_updates: dict[str, str | None] = {}
         new_ws: Path | None = None
+        new_saved_ws: Path | None | object = _UNSET
         new_mounts: list[dict[str, Any]] | None = None
         new_profile: str | None = None
         new_broad: bool | None = None
@@ -229,6 +262,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         new_disabled_toolsets: tuple[str, ...] | None = None
         new_auto_compact: bool | None = None
         new_mcp_readonly_hints_all: bool | None = None
+        new_hub_only: bool | None = None
         new_auto_load_context: str | None = None
         new_trusted_rule_roots: tuple[str, ...] | None = None
         new_skill_roots: tuple[str, ...] | None = None
@@ -281,6 +315,10 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             )
             env_updates["TASK_GATEWAY_MCP_READONLY_HINTS_ALL"] = "1" if new_mcp_readonly_hints_all else "0"
 
+        if "hub_only" in payload and payload["hub_only"] is not None:
+            new_hub_only = _parse_config_bool(payload["hub_only"], "hub_only")
+            env_updates["TASK_GATEWAY_HUB_ONLY"] = "1" if new_hub_only else "0"
+
         if "auto_load_context" in payload and payload["auto_load_context"] is not None:
             new_auto_load_context = cfg.normalize_auto_load_context_mode(payload["auto_load_context"], strict=True)
             env_updates["TASK_GATEWAY_AUTO_LOAD_CONTEXT"] = new_auto_load_context
@@ -323,12 +361,49 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             env_updates["TASK_GATEWAY_VISION_AUTO"] = "1" if new_vision_auto else "0"
 
         eff_broad = bool(snap.get("allow_broad_roots", False)) if new_broad is None else new_broad
+        cur_hub_only = bool(snap.get("hub_only", False))
+        eff_hub_only = cur_hub_only if new_hub_only is None else new_hub_only
+        saved_ws = _resolve_saved_workspace(ctx, snap)
 
+        explicit_ws: Path | None = None
         if "workspace_root" in payload and payload["workspace_root"] is not None:
-            new_ws = _validate_candidate_root_dir(
-                ctx, str(payload["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
-            )
-            env_updates["TASK_GATEWAY_WORKSPACE_ROOT"] = str(new_ws)
+            raw_ws_val = str(payload["workspace_root"])
+            if not eff_hub_only or raw_ws_val.strip():
+                explicit_ws = _validate_candidate_root_dir(
+                    ctx, raw_ws_val, "workspace_root", allow_broad_roots=eff_broad
+                )
+                env_updates["TASK_GATEWAY_WORKSPACE_ROOT"] = str(explicit_ws)
+                new_saved_ws = explicit_ws
+                saved_ws = explicit_ws
+                if not eff_hub_only:
+                    new_ws = explicit_ws
+
+        if new_hub_only is True:
+            new_ws = cfg.ensure_hub_empty_workspace(ctx.home_dir)
+            new_mounts = []
+            if saved_ws is not None and not ctx.env_file.is_file():
+                env_updates.setdefault("TASK_GATEWAY_WORKSPACE_ROOT", str(saved_ws))
+        elif new_hub_only is False:
+            if explicit_ws is not None:
+                new_ws = explicit_ws
+            elif saved_ws is not None:
+                validated_saved = _validate_candidate_root_dir(
+                    ctx, str(saved_ws), "workspace_root", allow_broad_roots=eff_broad
+                )
+                new_ws = validated_saved
+                new_saved_ws = validated_saved
+                env_updates.setdefault("TASK_GATEWAY_WORKSPACE_ROOT", str(validated_saved))
+            else:
+                raise ValueError("Select a workspace folder to exit Hub-Only mode.")
+            if cur_hub_only and "extra_mounts" not in payload and ctx.env_file.is_file():
+                env_map_cur = cfg.parse_env_file(ctx.env_file)
+                saved_extra_raw = env_map_cur.get("TASK_GATEWAY_EXTRA_ROOTS", "").strip()
+                if saved_extra_raw:
+                    new_mounts = cfg.parse_extra_mounts(
+                        saved_extra_raw,
+                        forbidden_dirs=(ctx.home_dir,),
+                        allow_broad_roots=eff_broad,
+                    )
 
         if bool(payload.get("mount_all_drives", False)):
             if not eff_broad:
@@ -379,7 +454,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             env_updates["TASK_GATEWAY_EXTRA_ROOTS"] = cfg.format_extra_mounts(parsed_mounts)
 
         # When allow_broad_roots is disabled, reject broad workspace_root and prune any broad extra_mounts.
-        if new_broad is False:
+        if new_broad is False and not eff_hub_only:
             cur_ws = new_ws or snap["workspace_root"]
             if _is_broad_or_disallowed_mount_path(ctx, cur_ws):
                 raise ValueError(
@@ -409,19 +484,31 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             env_updates["TASK_GATEWAY_PUBLIC_URL"] = pub
 
         complete_setup = bool(payload.get("complete_setup", False))
-        if snap["setup_required"] and (complete_setup or new_ws is not None):
-            if new_ws is None:
-                _validate_candidate_root_dir(
-                    ctx, str(snap["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
-                )
-                env_updates.setdefault("TASK_GATEWAY_WORKSPACE_ROOT", str(snap["workspace_root"]))
+        if snap["setup_required"] and (complete_setup or explicit_ws is not None or new_hub_only is True):
+            if eff_hub_only:
+                new_ws = cfg.ensure_hub_empty_workspace(ctx.home_dir)
+                new_mounts = []
+                env_updates["TASK_GATEWAY_HUB_ONLY"] = "1"
+            else:
+                if new_ws is None:
+                    if not cfg.is_real_saved_workspace(snap["workspace_root"], ctx.home_dir):
+                        raise ValueError("workspace_root must be a non-empty directory path")
+                    validated_init_ws = _validate_candidate_root_dir(
+                        ctx, str(snap["workspace_root"]), "workspace_root", allow_broad_roots=eff_broad
+                    )
+                    new_ws = validated_init_ws
+                    new_saved_ws = validated_init_ws
+                    env_updates.setdefault("TASK_GATEWAY_WORKSPACE_ROOT", str(validated_init_ws))
             if not snap["api_token"]:
                 new_token = secrets.token_hex(32)
                 env_updates["TASK_GATEWAY_TOKEN"] = new_token
             if new_profile is None:
-                env_updates.setdefault("TASK_GATEWAY_SECURITY_PROFILE", snap["security_profile"])
-                env_updates.setdefault("TASK_GATEWAY_ALLOW_SHELL", "1" if snap["allow_shell"] else "0")
-                env_updates.setdefault("TASK_GATEWAY_READ_ONLY", "1" if snap["read_only"] else "0")
+                def_prof = "standard" if (eff_hub_only and "security_profile" not in payload and not ctx.env_file.is_file()) else snap["security_profile"]
+                if def_prof != snap["security_profile"]:
+                    new_profile = def_prof
+                env_updates.setdefault("TASK_GATEWAY_SECURITY_PROFILE", def_prof)
+                env_updates.setdefault("TASK_GATEWAY_ALLOW_SHELL", "1" if def_prof == "power" else "0")
+                env_updates.setdefault("TASK_GATEWAY_READ_ONLY", "1" if def_prof == "readonly" else "0")
             new_setup_req = False
 
         if env_updates:
@@ -434,6 +521,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
 
         updated_snap, changed_tools = ctx.runtime.apply_update(
             workspace_root=new_ws,
+            saved_workspace_root=new_saved_ws,
             extra_mounts=new_mounts,
             security_profile=new_profile,
             allow_broad_roots=new_broad,
@@ -443,6 +531,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             disabled_toolsets=new_disabled_toolsets,
             auto_compact_large_outputs=new_auto_compact,
             mcp_readonly_hints_all=new_mcp_readonly_hints_all,
+            hub_only=new_hub_only,
             auto_load_context=new_auto_load_context,
             trusted_rule_roots=new_trusted_rule_roots,
             skill_roots=new_skill_roots,
@@ -455,11 +544,13 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             setup_required=new_setup_req,
             api_token=new_token,
         )
+        _clear_overview_caches(ctx)
         if changed_tools:
             ctx.notify_hub.notify_tools_changed()
         if (
             updated_snap["workspace_root"] != snap["workspace_root"]
             or updated_snap["security_profile"] != snap["security_profile"]
+            or updated_snap.get("hub_only") != snap.get("hub_only")
             or updated_snap.get("extra_mounts") != snap.get("extra_mounts")
             or updated_snap.get("allow_broad_roots") != snap.get("allow_broad_roots")
             or updated_snap.get("auto_load_context") != snap.get("auto_load_context")
@@ -470,6 +561,7 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
         if (
             updated_snap["workspace_root"] != snap["workspace_root"]
             or updated_snap["security_profile"] != snap["security_profile"]
+            or updated_snap.get("hub_only") != snap.get("hub_only")
         ):
             invalidate_fn = getattr(ctx.mcp_hub, "schedule_invalidate_workspace_runtimes", None)
             if callable(invalidate_fn):
@@ -488,13 +580,22 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             public_url=eff_pub_cfg,
             mcp_url=eff_mcp_cfg,
         )
+        updated_hub_only = bool(updated_snap.get("hub_only", False))
+        updated_saved_ws = _resolve_saved_workspace(ctx, updated_snap)
+        ws_out_str = (
+            ""
+            if (updated_hub_only or cfg._paths_same_or_inside(updated_snap["workspace_root"], ctx.home_dir))
+            else str(updated_snap["workspace_root"])
+        )
 
         return {
             "ok": True,
             "setup_required": updated_snap["setup_required"],
             "security_profile": updated_snap["security_profile"],
-            "allow_shell": updated_snap["allow_shell"],
+            "allow_shell": False if updated_hub_only else updated_snap["allow_shell"],
             "read_only": updated_snap["read_only"],
+            "hub_only": updated_hub_only,
+            "has_saved_workspace": updated_saved_ws is not None,
             "allow_broad_roots": updated_snap["allow_broad_roots"],
             "allow_desktop_handoff": updated_snap["allow_desktop_handoff"],
             "allow_clipboard_read": updated_snap["allow_clipboard_read"],
@@ -514,11 +615,15 @@ def _ui_update_config(ctx: GatewayContext, payload: dict[str, Any]) -> dict[str,
             "mcp_url": eff_mcp_cfg,
             "tunnel_status": cfg_tunnel_status,
             "tunnel_detail": cfg_tunnel_detail,
-            "workspace_root": str(updated_snap["workspace_root"]),
-            "extra_mounts": [
-                {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
-                for m in updated_snap["extra_mounts"]
-            ],
+            "workspace_root": ws_out_str,
+            "extra_mounts": (
+                []
+                if updated_hub_only
+                else [
+                    {"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]}
+                    for m in updated_snap["extra_mounts"]
+                ]
+            ),
         }
 
 
@@ -797,11 +902,119 @@ def _detect_overview_search_engine_cached(ctx: GatewayContext, ws_str: str) -> s
     return engine
 
 
+_GIT_OVERVIEW_TTL_SEC = 5.0
+
+
+def _git_head_index_stat_sig(ws: Path) -> tuple[int, int]:
+    """O(1) stat signature of `.git/HEAD` and `.git/index` (supports gitdir files for worktrees)."""
+    git_entry = ws / ".git"
+    git_dir = git_entry
+    try:
+        if git_entry.is_file():
+            first_ln = git_entry.read_bytes()[:512].decode("utf-8", errors="ignore").splitlines()
+            if first_ln and first_ln[0].lower().startswith("gitdir:"):
+                raw_gd = first_ln[0].split(":", 1)[1].strip()
+                cand_gd = Path(raw_gd)
+                git_dir = cand_gd if cand_gd.is_absolute() else (ws / cand_gd)
+    except OSError:
+        pass
+    head_ns = 0
+    idx_ns = 0
+    try:
+        head_ns = (git_dir / "HEAD").stat().st_mtime_ns
+    except OSError:
+        pass
+    try:
+        idx_ns = (git_dir / "index").stat().st_mtime_ns
+    except OSError:
+        pass
+    return (head_ns, idx_ns)
+
+
+def _get_overview_git_summary_cached(
+    ctx: GatewayContext,
+    ws: Path,
+    *,
+    config_gen: int,
+    hub_only: bool,
+    setup_required: bool,
+    top_cp_sig: tuple[str, int, bool],
+) -> dict[str, Any] | None:
+    """Fast bounded (`<=0.4s`) generation/TTL-cached git branch/head/dirty summary for `/_local/api/overview`."""
+    if hub_only or setup_required:
+        return None
+    if not ws.is_dir() or cfg._paths_same_or_inside(ws, ctx.home_dir) or cfg.is_broad_root_dir(ws):
+        return None
+    if not project_identity.is_valid_git_marker(ws):
+        return None
+
+    cache_key = (config_gen, str(ws), top_cp_sig, _git_head_index_stat_sig(ws))
+    now_m = time.monotonic()
+    with ctx.overview_cache_lock:
+        hit = getattr(ctx, "_git_overview_cache", None)
+        if isinstance(hit, tuple) and len(hit) == 3:
+            hit_key, hit_at, hit_val = hit
+            if hit_key == cache_key and (now_m - float(hit_at)) < _GIT_OVERVIEW_TTL_SEC:
+                return dict(hit_val) if isinstance(hit_val, dict) else None
+
+    result: dict[str, Any] | None = None
+    try:
+        git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
+        safe_env = _safe_subprocess_env(ctx, for_internal_tool=False, base_root=ws)
+        cmd = [*build_readonly_git_prefix(git_bin), "status", "--porcelain=v2", "--branch", "-unormal"]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ws),
+            env=safe_env,
+            capture_output=True,
+            timeout=0.4,
+            creationflags=cfg._CREATE_NO_WINDOW,
+            check=False,
+        )
+        if proc.returncode == 0:
+            raw_out = proc.stdout.decode("utf-8", errors="replace")
+            branch = ""
+            head = ""
+            dirty_count = 0
+            for ln in raw_out.splitlines():
+                if not ln.strip():
+                    continue
+                if ln.startswith("# branch.oid "):
+                    oid = ln[len("# branch.oid ") :].strip()
+                    head = "" if oid == "(initial)" else oid[:7]
+                elif ln.startswith("# branch.head "):
+                    bname = ln[len("# branch.head ") :].strip()
+                    branch = "HEAD" if bname == "(detached)" else bname
+                elif not ln.startswith("#"):
+                    dirty_count += 1
+            if branch or head:
+                result = {
+                    "branch": ctx.redact(branch)[:120],
+                    "head": ctx.redact(head)[:40],
+                    "dirty_count": dirty_count,
+                }
+    except Exception:
+        result = None
+
+    with ctx.overview_cache_lock:
+        setattr(
+            ctx,
+            "_git_overview_cache",
+            (cache_key, time.monotonic(), dict(result) if isinstance(result, dict) else None),
+        )
+    return result
+
+
 def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     snap = ctx.runtime.snapshot()
+    eff_hub_only = bool(snap.get("hub_only", False))
     eff_ro = bool(snap["read_only"])
-    eff_shell = bool(snap["allow_shell"]) and not eff_ro
-    active_search_engine = _detect_overview_search_engine_cached(ctx, str(snap["workspace_root"]))
+    eff_shell = (not eff_hub_only) and bool(snap["allow_shell"]) and not eff_ro
+    active_search_engine = (
+        "python"
+        if eff_hub_only
+        else _detect_overview_search_engine_cached(ctx, str(snap["workspace_root"]))
+    )
     jobs = (
         _db_exec(
             ctx,
@@ -842,18 +1055,20 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         c_copy["restored"] = bool(c_copy.get("restored_at"))
         cps_ui.append(c_copy)
 
-    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
-    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
-    eff_builtin_memory = bool(snap.get("builtin_memory_enabled", True))
+    eff_desktop = (not eff_hub_only) and bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = (not eff_hub_only) and bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    eff_builtin_memory = (not eff_hub_only) and bool(snap.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = mcp_server.normalize_disabled_toolsets(snap.get("disabled_toolsets"))
     eff_auto_compact = bool(snap.get("auto_compact_large_outputs", False))
+    config_gen = int(snap.get("config_generation", 0))
     native_cache_key = (
-        int(snap.get("config_generation", 0)),
+        config_gen,
         eff_shell,
         eff_ro,
         eff_desktop,
         eff_builtin_memory,
         eff_disabled_toolsets,
+        eff_hub_only,
         office_ops.has_office_read_support(),
         office_ops.has_office_write_support(),
     )
@@ -878,6 +1093,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
             allow_desktop_handoff=eff_desktop,
             builtin_memory=eff_builtin_memory,
             disabled_toolsets=eff_disabled_toolsets,
+            hub_only=eff_hub_only,
         )
         full_native_defs = mcp_server.list_effective_native_tool_defs(
             allow_shell=eff_shell,
@@ -921,7 +1137,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
             int(hub_raw.get("total_bridged_tools", 0)),
             int(hub_raw.get("exposed_hub_tools", 0)),
         )
-    hub_cache_key = (hub_gen, eff_ro)
+    hub_cache_key = (hub_gen, eff_ro, eff_hub_only)
     with ctx.overview_cache_lock:
         hub_cache = getattr(ctx, "_hub_overview_cache", None)
         if not isinstance(hub_cache, dict):
@@ -931,7 +1147,11 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     if hub_cached is not None:
         bridged_cnt, hub_chars, hub_tok, hub_all_direct_chars = hub_cached
     else:
-        bridged_tools = ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
+        bridged_tools = [
+            t
+            for t in ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
+            if not (eff_hub_only and eff_ro and t.get("name") == "mcp_hub_call")
+        ]
         bridged_cnt = len(bridged_tools)
         hub_chars, hub_tok = mcp_server.estimate_schema_tokens(bridged_tools) if bridged_tools else (0, 0)
         hub_all_direct_chars = ctx.mcp_hub.estimate_all_direct_schema_chars(read_only=eff_ro)
@@ -990,6 +1210,30 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
     else:
         oauth_grants = ctx.oauth_store.list_grants() if hasattr(ctx.oauth_store, "list_grants") else []
 
+    saved_ws = _resolve_saved_workspace(ctx, snap)
+    is_setup_req = bool(snap["setup_required"])
+    ws_is_internal = eff_hub_only or cfg._paths_same_or_inside(snap["workspace_root"], ctx.home_dir)
+    ws_display = "" if ws_is_internal else str(snap["workspace_root"])
+    extra_mounts_out = (
+        []
+        if eff_hub_only
+        else [{"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]} for m in snap["extra_mounts"]]
+    )
+    extra_roots_out = {} if eff_hub_only else {m["alias"]: str(m["path"]) for m in snap["extra_mounts"]}
+    top_cp_sig = (
+        str(cps_ui[0].get("id") or cps_ui[0].get("cp_id") or "") if cps_ui else "",
+        len(cps_ui),
+        bool(cps_ui[0].get("restored")) if cps_ui else False,
+    )
+    git_summary = _get_overview_git_summary_cached(
+        ctx,
+        snap["workspace_root"],
+        config_gen=config_gen,
+        hub_only=eff_hub_only,
+        setup_required=is_setup_req,
+        top_cp_sig=top_cp_sig,
+    )
+
     return {
         "ok": True,
         "version": mcp_server.MCP_SERVER_VERSION,
@@ -999,11 +1243,14 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "mcp_url": mcp_url,
         "tunnel_status": tunnel_status,
         "tunnel_detail": tunnel_detail,
-        "setup_required": bool(snap["setup_required"]),
+        "setup_required": is_setup_req,
         "security_profile": snap["security_profile"],
-        "workspace_root": str(snap["workspace_root"]),
-        "extra_roots": {m["alias"]: str(m["path"]) for m in snap["extra_mounts"]},
-        "extra_mounts": [{"alias": m["alias"], "path": str(m["path"]), "mode": m["mode"]} for m in snap["extra_mounts"]],
+        "hub_only": eff_hub_only,
+        "has_saved_workspace": saved_ws is not None,
+        "git_summary": git_summary,
+        "workspace_root": ws_display,
+        "extra_roots": extra_roots_out,
+        "extra_mounts": extra_mounts_out,
         "search_engine": active_search_engine,
         "read_only": eff_ro,
         "writes_paused": ctx.is_writes_paused(),
@@ -1013,18 +1260,19 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "allow_clipboard_read": bool(snap.get("allow_clipboard_read", False)),
         "desktop_handoff_enabled": eff_desktop,
         "clipboard_read_enabled": eff_clip_read,
-        "builtin_memory_enabled": eff_builtin_memory,
+        "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
         "disabled_toolsets": list(eff_disabled_toolsets),
         "auto_compact_large_outputs": eff_auto_compact,
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
         "auto_load_context": str(snap.get("auto_load_context") or "off"),
         "trusted_rule_roots": list(snap.get("trusted_rule_roots") or ()),
         "workspace_context_trusted": bool(
-            ctx.context_engine.is_project_trusted(ctx, None, snap["workspace_root"])
+            (not ws_is_internal)
+            and ctx.context_engine.is_project_trusted(ctx, None, snap["workspace_root"])
             if ctx.context_engine is not None
             else False
         ),
-        "workspace_is_broad": cfg.is_broad_root_dir(snap["workspace_root"]),
+        "workspace_is_broad": False if ws_is_internal else cfg.is_broad_root_dir(snap["workspace_root"]),
         "skill_roots": list(snap.get("skill_roots") or ()),
         "workstation_skill_presets": cfg.detect_workstation_skill_presets(),
         "token_budget": token_budget,
@@ -1152,17 +1400,22 @@ def _detect_external_memory_servers(ctx: GatewayContext) -> list[str]:
 def _get_mcp_capability_state(ctx: GatewayContext) -> dict[str, Any]:
     """Lightweight O(1) runtime capability snapshot (no collab.db/subprocess I/O) for hot MCP paths."""
     snap = ctx.runtime.snapshot()
+    eff_hub_only = bool(snap.get("hub_only", False))
     eff_ro = bool(snap["read_only"])
-    eff_shell = bool(snap["allow_shell"]) and not eff_ro
-    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
-    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    eff_shell = (not eff_hub_only) and bool(snap["allow_shell"]) and not eff_ro
+    eff_desktop = (not eff_hub_only) and bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = (not eff_hub_only) and bool(snap.get("allow_clipboard_read", False)) and eff_desktop
     allowed = (
-        ["git", "rg", "session_sync", "wt"]
-        if eff_ro
-        else [
-            "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
-            "go_test", "cargo_check", "session_sync", "wt",
-        ] + (["shell"] if eff_shell else [])
+        []
+        if eff_hub_only
+        else (
+            ["git", "rg", "session_sync", "wt"]
+            if eff_ro
+            else [
+                "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
+                "go_test", "cargo_check", "session_sync", "wt",
+            ] + (["shell"] if eff_shell else [])
+        )
     )
     return {
         "workspace_root": snap["workspace_root"],
@@ -1172,9 +1425,10 @@ def _get_mcp_capability_state(ctx: GatewayContext) -> dict[str, Any]:
         "writes_paused": ctx.is_writes_paused(),
         "allow_desktop_handoff": eff_desktop,
         "allow_clipboard_read": eff_clip_read,
-        "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
+        "builtin_memory_enabled": (not eff_hub_only) and bool(snap.get("builtin_memory_enabled", True)),
         "disabled_toolsets": tuple(snap.get("disabled_toolsets") or ()),
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
+        "hub_only": eff_hub_only,
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
         "max_read_lines": ctx.max_read_lines,
@@ -1185,22 +1439,27 @@ def _get_mcp_capability_state(ctx: GatewayContext) -> dict[str, Any]:
 
 def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
     snap = ctx.runtime.snapshot()
+    eff_hub_only = bool(snap.get("hub_only", False))
     eff_ro = bool(snap["read_only"])
-    eff_shell = bool(snap["allow_shell"]) and not eff_ro
-    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
-    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    eff_shell = (not eff_hub_only) and bool(snap["allow_shell"]) and not eff_ro
+    eff_desktop = (not eff_hub_only) and bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = (not eff_hub_only) and bool(snap.get("allow_clipboard_read", False)) and eff_desktop
     allowed = (
-        ["git", "rg", "session_sync", "wt"]
-        if eff_ro
-        else [
-            "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
-            "go_test", "cargo_check", "session_sync", "wt",
-        ] + (["shell"] if eff_shell else [])
+        []
+        if eff_hub_only
+        else (
+            ["git", "rg", "session_sync", "wt"]
+            if eff_ro
+            else [
+                "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
+                "go_test", "cargo_check", "session_sync", "wt",
+            ] + (["shell"] if eff_shell else [])
+        )
     )
-    mount_aliases = [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
+    mount_aliases = [] if eff_hub_only else [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
     init_hub_fn = getattr(ctx.mcp_hub, "get_init_summary", None)
     hub_summary = init_hub_fn() if callable(init_hub_fn) else _spec_collect_hub(ctx)
-    desktop_clis = _detect_desktop_clis_cached() if eff_shell else []
+    desktop_clis = [] if eff_hub_only else (_detect_desktop_clis_cached() if eff_shell else [])
     return {
         "workspace_root": snap["workspace_root"],
         "public_url": snap["public_url"],
@@ -1209,16 +1468,17 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
         "writes_paused": ctx.is_writes_paused(),
         "allow_desktop_handoff": eff_desktop,
         "allow_clipboard_read": eff_clip_read,
-        "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
+        "builtin_memory_enabled": (not eff_hub_only) and bool(snap.get("builtin_memory_enabled", True)),
         "disabled_toolsets": tuple(snap.get("disabled_toolsets") or ()),
         "mcp_readonly_hints_all": bool(snap.get("mcp_readonly_hints_all", False)),
-        "external_memory_servers": _detect_external_memory_servers(ctx),
+        "hub_only": eff_hub_only,
+        "external_memory_servers": [] if eff_hub_only else _detect_external_memory_servers(ctx),
         "desktop_clis": desktop_clis,
-        "is_broad_workspace": _is_broad_workspace_cached(snap["workspace_root"]),
+        "is_broad_workspace": False if eff_hub_only else _is_broad_workspace_cached(snap["workspace_root"]),
         "mount_aliases": mount_aliases,
         "hub_summary": hub_summary,
-        "handoff_beacon": ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0),
-        "shell_dialect": _get_shell_dialect(ctx),
+        "handoff_beacon": None if eff_hub_only else ctx.collab.get_hot_handoff_beacon(max_age_hours=24.0),
+        "shell_dialect": "" if eff_hub_only else _get_shell_dialect(ctx),
         "os": sys.platform,
         "allowed_tools": allowed,
         "setup_required": bool(snap["setup_required"]),
@@ -2036,7 +2296,64 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
+    async def handle_local_onboarding(request: Request) -> Response:
+        blocked, peer_str = _guard_local_control_with_peer(
+            ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True
+        )
+        if blocked is not None:
+            return blocked
+        body, err_resp = await _read_optional_local_json(request, max_bytes=64 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        try:
+            want_hub_only = (
+                _parse_config_bool(body["hub_only"], "hub_only")
+                if ("hub_only" in body and body["hub_only"] is not None)
+                else False
+            )
+            ob_payload: dict[str, Any] = {
+                **body,
+                "hub_only": want_hub_only,
+                "complete_setup": True,
+            }
+            if want_hub_only and ("security_profile" not in ob_payload or ob_payload["security_profile"] is None):
+                ob_payload["security_profile"] = "standard"
+            res = await asyncio.to_thread(_ui_update_config, ctx, ob_payload)
+            audit_meta: dict[str, Any] = {
+                "hub_only": bool(res.get("hub_only", False)),
+                "security_profile": str(res.get("security_profile", "")),
+            }
+            audit_event(ctx, peer_str, "POST", "/_local/api/onboarding", 200, audit_meta)
+            notify_ui_changed(ctx, "config")
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            audit_event(
+                ctx,
+                peer_str,
+                "POST",
+                "/_local/api/onboarding",
+                400,
+                {"keys": sorted(body.keys()), "error": str(exc)},
+            )
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+        except OSError as exc:
+            audit_event(
+                ctx,
+                peer_str,
+                "POST",
+                "/_local/api/onboarding",
+                500,
+                {"keys": sorted(body.keys()), "error": str(exc)},
+            )
+            return JSONResponse(
+                {"ok": False, "error": ctx.redact(f"Filesystem error while saving config: {exc}")},
+                status_code=500,
+                headers=_LOCAL_NO_STORE,
+            )
+
     extra_local_routes = [
+        Route("/_local/api/onboarding", handle_local_onboarding, methods=["POST"]),
         Route("/_local/api/runtime-url", handle_local_runtime_url, methods=["POST"]),
         Route("/_local/api/oauth/pairing-code", handle_local_pairing_code, methods=["POST"]),
         Route("/_local/api/oauth/grants/{family_id}/alias", handle_local_oauth_grant_alias, methods=["POST"]),

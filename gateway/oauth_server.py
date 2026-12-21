@@ -474,16 +474,34 @@ class OAuthStore:
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA temp_store=MEMORY;")
-        except Exception:
-            conn.close()
-            raise
-        return conn
+        for attempt in range(4):
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=10000;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA temp_store=MEMORY;")
+                return conn
+            except sqlite3.OperationalError as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                msg = str(exc).lower()
+                if attempt < 3 and ("locked" in msg or "busy" in msg):
+                    time.sleep(0.03 * (attempt + 1))
+                    continue
+                raise
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                raise
+        raise RuntimeError("unreachable")
 
     def _init_db(self) -> None:
         conn = self._connect()
@@ -987,14 +1005,18 @@ class OAuthStore:
         if not batch or not self.db_path.exists():
             return 0
         try:
-            conn = self._connect()
-            try:
-                for fid, ts in batch.items():
-                    conn.execute("UPDATE oauth_grants SET last_seen_at = MAX(last_seen_at, ?) WHERE family_id = ?", (ts, fid))
-                conn.commit()
-                return len(batch)
-            finally:
-                conn.close()
+            with self._db_lock:
+                conn = self._connect()
+                try:
+                    for fid, ts in batch.items():
+                        conn.execute(
+                            "UPDATE oauth_grants SET last_seen_at = MAX(last_seen_at, ?) WHERE family_id = ?",
+                            (ts, fid),
+                        )
+                    conn.commit()
+                    return len(batch)
+                finally:
+                    conn.close()
         except (sqlite3.Error, OSError):
             return 0
 

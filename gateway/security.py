@@ -1370,6 +1370,34 @@ def get_caller_identity(request: Request) -> CallerIdentity:
     )
 
 
+def _is_hub_only_blocked_rest_path(path: str, method: str) -> bool:
+    """Return True for local workspace REST endpoints disabled when `TASK_GATEWAY_HUB_ONLY=1`."""
+    if path.startswith("/v1/") and path != "/v1/spec":
+        return True
+    if path == "/jobs" and method.upper() == "POST":
+        return True
+    return False
+
+
+def _hub_only_post_auth_gate(ctx: GatewayContext, request: Request) -> JSONResponse | None:
+    """Enforce hub-only REST endpoint blocking strictly AFTER authentication succeeds."""
+    if not ctx.runtime.is_hub_only():
+        return None
+    path = request.url.path
+    method = request.method
+    if not _is_hub_only_blocked_rest_path(path, method):
+        return None
+    audit_event(ctx, _client_ip(ctx, request), method, path, 403, {"reason": "hub_only"})
+    return JSONResponse(
+        {
+            "ok": False,
+            "code": "hub_only",
+            "error": "Endpoint disabled in hub-only mode (TASK_GATEWAY_HUB_ONLY=1)",
+        },
+        status_code=403,
+    )
+
+
 async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool, JSONResponse | None]:
     if ctx.runtime.is_setup_required():
         return False, _setup_required_response(ctx)
@@ -1379,6 +1407,9 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
         and getattr(state, "_gembridge_pre_authenticated", False)
         and isinstance(getattr(state, "caller_identity", None), CallerIdentity)
     ):
+        hub_err = _hub_only_post_auth_gate(ctx, request)
+        if hub_err is not None:
+            return False, hub_err
         return True, None
     ip = _client_ip(ctx, request)
     now = time.monotonic()
@@ -1408,6 +1439,9 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
                 with ctx.auth_lock:
                     ctx.auth_fails.pop(ip, None)
                     ctx.auth_recovery_last.pop(ip, None)
+                hub_err = _hub_only_post_auth_gate(ctx, request)
+                if hub_err is not None:
+                    return False, hub_err
                 return True, None
         audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
         return False, _error_json(
@@ -1422,6 +1456,9 @@ async def _check_auth_async(ctx: GatewayContext, request: Request) -> tuple[bool
         ident = await _authenticate_bearer_async(ctx, request, bearer_tok, ip)
         if ident is not None:
             _attach_caller_identity(request, ident)
+            hub_err = _hub_only_post_auth_gate(ctx, request)
+            if hub_err is not None:
+                return False, hub_err
             return True, None
 
     _record_auth_failure(ctx, ip)
@@ -1466,6 +1503,9 @@ def _check_auth(ctx: GatewayContext, request: Request) -> tuple[bool, JSONRespon
                 with ctx.auth_lock:
                     ctx.auth_fails.pop(ip, None)
                     ctx.auth_recovery_last.pop(ip, None)
+                hub_err = _hub_only_post_auth_gate(ctx, request)
+                if hub_err is not None:
+                    return False, hub_err
                 return True, None
         audit_event(ctx, ip, request.method, request.url.path, 429, {"reason": "auth_rate_limited"})
         return False, _error_json(
@@ -1480,6 +1520,9 @@ def _check_auth(ctx: GatewayContext, request: Request) -> tuple[bool, JSONRespon
         ident = _authenticate_bearer(ctx, request, bearer_tok, ip)
         if ident is not None:
             _attach_caller_identity(request, ident)
+            hub_err = _hub_only_post_auth_gate(ctx, request)
+            if hub_err is not None:
+                return False, hub_err
             return True, None
 
     _record_auth_failure(ctx, ip)

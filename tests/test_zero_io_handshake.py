@@ -199,14 +199,14 @@ class TestZeroIoHandshake(unittest.TestCase):
                 self.assertIsNotNone(t2)
 
                 # 3. Grace refresh clamps old access token to grace window, and post-grace replay wipes family cache
-                t3 = store.refresh(refresh_token=t2["refresh_token"], client_id=cid, grace_sec=0.4)
+                t3 = store.refresh(refresh_token=t2["refresh_token"], client_id=cid, grace_sec=1.2)
                 self.assertIsNotNone(t3)
                 self.assertIsNotNone(store.resolve_access_token(t2["access_token"]))
                 self.assertIsNotNone(store.resolve_access_token(t3["access_token"]))
-                time.sleep(0.55)
+                time.sleep(1.45)
                 self.assertIsNone(store.resolve_access_token(t2["access_token"]))
                 # Replay old refresh token after grace -> family wipe must immediately evict t3 from memory cache
-                replay = store.refresh(refresh_token=t2["refresh_token"], client_id=cid, grace_sec=0.4)
+                replay = store.refresh(refresh_token=t2["refresh_token"], client_id=cid, grace_sec=1.2)
                 self.assertIsNone(replay)
                 self.assertIsNone(store.resolve_access_token(t3["access_token"]))
 

@@ -28,6 +28,7 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import time
 from typing import Any
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -309,16 +310,34 @@ def _decode_bytes(b: bytes) -> str:
 
 def get_conn() -> sqlite3.Connection:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA temp_store=MEMORY;")
-    except Exception:
-        conn.close()
-        raise
-    return conn
+    for attempt in range(4):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            return conn
+        except sqlite3.OperationalError as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            msg = str(exc).lower()
+            if attempt < 3 and ("locked" in msg or "busy" in msg):
+                time.sleep(0.03 * (attempt + 1))
+                continue
+            raise
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            raise
+    raise RuntimeError("unreachable")
 
 
 def init_db() -> sqlite3.Connection:

@@ -4,6 +4,28 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.5] - 2026-12-21
+
+### Security
+- **Positive Per-Tool CLI Flag Allowlisting & Long-Option Abbreviation Hardening (`gateway/exec_policy.py`, `gateway/wt.py`, `gateway/session_sync.py`, `docs/SECURITY-AND-LIMITS.md`, fixes [`GHSA-4x66-75p8-cfrc`](https://github.com/mingzi206-gh/GemBridge/security/advisories/GHSA-4x66-75p8-cfrc), thanks `@HexMystic`)**:
+  - Replaced denylist-only Git option checks with exact full-spelling per-subcommand positive flag allowlists (`GIT_POSITIVE_FLAGS_BY_SUBCMD`, blocking `git` `parse-options` prefix-abbreviation RCE in `readonly` and `standard` profiles) and closed 6 sibling CLI option-parsing bypass classes across `rg`, `pytest` (`@argfile` and short-flag clusters), `python_check` (`unittest` `-s`/`-t`/`-p` path confinement), `go_test`, `cargo_check`, `npm_test`/`bun_test`, `wt`, and `session_sync`.
+  - Added [`docs/SECURITY-AND-LIMITS.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/SECURITY-AND-LIMITS.md) documenting security profiles, PathJail, positive CLI allowlists, multi-IP SSRF guards, and runtime payload/LRU bounds.
+
+### Added
+- **Zero-Friction Pure MCP Hub Router Mode (`--hub-only` / `TASK_GATEWAY_HUB_ONLY=1`, `gateway/config.py`, `gateway/context.py`, `gateway/cli.py`, `gateway/doctor.py`, `gateway/routes/state.py`, `gateway/mcp/`, `gateway/ui_bridge.py`, `gateway/ui_assets/`, closes [#54](https://github.com/mingzi206-gh/GemBridge/pull/54), thanks `@zhanghuiyunj-commits`)**:
+  - Added 1-click folderless Pure MCP Hub Router mode selectable from the `/ui` First-Run Setup Wizard (**Skip folder (use as MCP Hub router only)**), live `/ui -> Workspace` toggle (preserving saved workspace path for 1-click restore), or `gembridge up --hub-only` / `--no-hub-only`.
+  - Isolates runtime `workspace_root` to an auto-created empty `0700` sandbox (`<LAGK_HOME>/hub_empty_workspace`, never `<LAGK_HOME>`), enforces post-auth `403` (`code: "hub_only"`) gating across workspace REST/MCP endpoints (`401` before `403`), and clamps `/mcp/ro` and `readonly` to read-only Hub tools.
+- **1-RTT Sequential MCP Hub Batching, Visual Readback & Turn-0 Instructions Priority (`gateway/hub/manager.py`, `gateway/mcp/{schemas,dispatch,instructions}.py`, closes [#56](https://github.com/mingzi206-gh/GemBridge/pull/56), thanks `@cnYui`)**:
+  - Added `calls=[...]` (`1..8` sequential steps) on `mcp_hub_call` and `mcp_hub_call_ro` with fail-closed pre-step capability validation, shared `<= 45.0s` cumulative wall-clock budget, and automatic early stop on async `hub_*` job promotion.
+  - Added `return_images` (`1..4` workspace images) and `image_ocr` 1-RTT visual readback on `files_patch` and `shell_exec` strictly on `exit 0` (without `cleanup_paths` auto-deletion), promoted `Edit with files_patch` to Priority 2 in `initialize.instructions` (`<= 1,400` chars), and added **Codex CLI** and **OpenCode** quick-connect tabs across `/ui` (all 6 locales) and `README*.md`.
+
+### Fixed
+- **Multi-IP DNS-Pinned Connect Fallback & Tailscale Funnel Multi-Ingress Warm Keepalive (`gateway/hub/{net_guard,http_transport,oauth_client}.py`, `gateway/task_gateway.py`, fixes [#57](https://github.com/mingzi206-gh/GemBridge/issues/57), thanks `@ossphil`)**:
+  - Added `validate_and_resolve_candidates` and `open_pinned_connection_with_fallback` across MCP Hub HTTP pooling (`checkout_idle_any`) and OAuth discovery so multi-record hosts fall back cleanly across SSRF-validated candidate IPs on pre-request TCP connect errors while failing closed immediately on `ssl.SSLError`.
+  - Added automatic Tailscale Funnel multi-ingress warm keepalive (`TASK_GATEWAY_FUNNEL_KEEPALIVE_SEC`, default `45`s) resolving public Funnel ingress IPs via DoH (bypassing local MagicDNS) and probing each ingress with unauthenticated SNI `HEAD /health` so WireGuard sessions and symmetric-NAT mappings stay warm.
+- **SQLite `PRAGMA` Connect Lock Self-Healing Across All 5 Stores (`gateway/{oauth_server,jobs_store,collab_store,memory_store,session_sync}.py`, fixes [#58](https://github.com/mingzi206-gh/GemBridge/issues/58), thanks `@ossphil`)**:
+  - Added bounded retry-with-backoff and connection cleanup on transient `database is locked` / `busy` errors during `_connect()` `PRAGMA` initialization across all 5 SQLite WAL stores (`busy_timeout=10000`), and serialized `OAuthStore.flush_pending_last_seen` under `self._db_lock`.
+
 ## [0.12.4] - 2026-12-17
 
 ### Fixed

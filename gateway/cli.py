@@ -880,11 +880,25 @@ def _run_up(args: argparse.Namespace) -> int:
 
     env_file = home_dir / "gateway.env"
     req_profile = _resolve_requested_profile(args)
+    req_hub_only: bool | None = getattr(args, "hub_only", None)
+    env_map_pre = cfg.parse_env_file(env_file) if env_file.is_file() else {}
+    eff_hub_only_pre = (
+        req_hub_only
+        if req_hub_only is not None
+        else (cfg.get_hub_only(env_map=env_map_pre) if env_file.is_file() else False)
+    )
+    has_saved_ws_pre = cfg.is_real_saved_workspace(
+        env_map_pre.get("TASK_GATEWAY_WORKSPACE_ROOT", "") or env_map_pre.get("LSM_WORKSPACE_ROOT", ""),
+        home_dir,
+    )
 
-    enter_setup = bool(getattr(args, "setup", False)) or (not env_file.is_file() and not args.workspace)
+    enter_setup = bool(getattr(args, "setup", False)) or (
+        not args.workspace
+        and not eff_hub_only_pre
+        and (not env_file.is_file() or not has_saved_ws_pre)
+    )
 
     if enter_setup:
-        env_map_pre = cfg.parse_env_file(env_file) if env_file.is_file() else {}
         want_lan_setup = (req_ui_lan is True) or (req_ui_lan is None and cfg.get_ui_allow_lan(env_map=env_map_pre))
         tok_pre = env_map_pre.get("TASK_GATEWAY_TOKEN", "").strip()
         if want_lan_setup and not cfg.validate_gateway_token(tok_pre)[0]:
@@ -896,8 +910,11 @@ def _run_up(args: argparse.Namespace) -> int:
         home_dir.mkdir(parents=True, exist_ok=True)
         for sub in ("state", "logs"):
             (home_dir / sub).mkdir(parents=True, exist_ok=True)
+        setup_empty_ws = cfg.ensure_hub_empty_workspace(home_dir)
         cfg.tighten_file_acl(home_dir, is_dir=True)
         _ensure_ripgreprc(home_dir)
+        if env_file.is_file() and req_hub_only is False:
+            cfg.upsert_env_values(env_file, {"TASK_GATEWAY_HUB_ONLY": "0"})
         env_map = cfg.parse_env_file(env_file) if env_file.is_file() else {}
         try:
             port = _resolve_port(args.port, env_map)
@@ -929,15 +946,18 @@ def _run_up(args: argparse.Namespace) -> int:
         sub_env["LAGK_ENV_FILE"] = str(env_file)
         sub_env["TASK_GATEWAY_PORT"] = str(port)
         sub_env["TASK_GATEWAY_ALLOW_SETUP_UI"] = "1"
-        if getattr(args, "setup", False):
-            sub_env["TASK_GATEWAY_SETUP_REQUIRED"] = "1"
-        eff_prof = req_profile or "power"
+        sub_env["TASK_GATEWAY_SETUP_REQUIRED"] = "1"
+        if req_hub_only is False:
+            sub_env["TASK_GATEWAY_HUB_ONLY"] = "0"
+        eff_prof = req_profile or (env_map.get("TASK_GATEWAY_SECURITY_PROFILE", "").strip().lower() or "power")
+        if eff_prof not in ("power", "standard", "readonly"):
+            eff_prof = "power"
         sub_env["TASK_GATEWAY_SECURITY_PROFILE"] = eff_prof
         sub_env["TASK_GATEWAY_ALLOW_SHELL"] = "1" if eff_prof == "power" else "0"
         sub_env["TASK_GATEWAY_READ_ONLY"] = "1" if eff_prof == "readonly" else "0"
 
         gw_kwargs: dict[str, object] = {
-            "cwd": str(home_dir),
+            "cwd": str(setup_empty_ws),
             "env": sub_env,
             "stdin": subprocess.DEVNULL,
         }
@@ -1021,9 +1041,19 @@ def _run_up(args: argparse.Namespace) -> int:
                         print(f"  MCP Endpoint   : {mcp_ep}")
                         if cfg.is_custom_public_url(pub_url):
                             print(f"  Public Origin  : {pub_url} (custom reverse proxy; verify with 'gembridge doctor --live')")
+                        ov_hub = bool(ov.get("hub_only", False))
+                        ov_ws_disp = "(none - hub-only mode)" if ov_hub else (ov.get("workspace_root") or "-")
+                        if ov_hub:
+                            ov_mode_disp = (
+                                f"HUB-ONLY READ-ONLY ({ov.get('mcp_tools_count', 2)} core native + Hub tools)"
+                                if ov.get("read_only")
+                                else f"HUB-ONLY ROUTER ({ov.get('mcp_tools_count', 3)} core native + Hub tools)"
+                            )
+                        else:
+                            ov_mode_disp = f"{str(ov.get('security_profile', 'power')).upper()} ({ov.get('mcp_tools_count', 20)} MCP tools)"
                         print(f"  Local Console  : http://127.0.0.1:{port}/ui")
-                        print(f"  Workspace      : {ov.get('workspace_root', '-')}")
-                        print(f"  Mode           : {str(ov.get('security_profile', 'power')).upper()} ({ov.get('mcp_tools_count', 20)} MCP tools)")
+                        print(f"  Workspace      : {ov_ws_disp}")
+                        print(f"  Mode           : {ov_mode_disp}")
                         print(f"  Token          : hidden in {env_file} (use 'gembridge pair', /ui, or 'gembridge token')")
                         print("=" * 64)
                         if args.tunnel == "auto" and t_mode == "none" and not pub_url:
@@ -1040,7 +1070,27 @@ def _run_up(args: argparse.Namespace) -> int:
     if not env_file.is_file():
         init_port = args.port or 8787
         init_py = REPO_ROOT / "init.py"
-        if init_py.is_file() and (REPO_ROOT / "templates").is_dir():
+        if eff_hub_only_pre and not args.workspace:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            for sub in ("state", "logs"):
+                (home_dir / sub).mkdir(parents=True, exist_ok=True)
+            cfg.ensure_hub_empty_workspace(home_dir)
+            cfg.tighten_file_acl(home_dir, is_dir=True)
+            _ensure_ripgreprc(home_dir)
+            init_prof = req_profile or "standard"
+            cfg.upsert_env_values(
+                env_file,
+                {
+                    "TASK_GATEWAY_TOKEN": secrets.token_hex(32),
+                    "TASK_GATEWAY_PORT": str(init_port),
+                    "TASK_GATEWAY_HUB_ONLY": "1",
+                    "TASK_GATEWAY_SECURITY_PROFILE": init_prof,
+                    "TASK_GATEWAY_ALLOW_SHELL": "1" if init_prof == "power" else "0",
+                    "TASK_GATEWAY_READ_ONLY": "1" if init_prof == "readonly" else "0",
+                    "LAGK_HOME": str(home_dir),
+                },
+            )
+        elif init_py.is_file() and (REPO_ROOT / "templates").is_dir():
             init_cmd = [
                 sys.executable,
                 str(init_py),
@@ -1127,11 +1177,14 @@ def _run_up(args: argparse.Namespace) -> int:
         updates["TASK_GATEWAY_ALLOW_SHELL"] = "1" if req_profile == "power" else "0"
         updates["TASK_GATEWAY_READ_ONLY"] = "1" if req_profile == "readonly" else "0"
     elif "TASK_GATEWAY_SECURITY_PROFILE" not in env_map and "TASK_GATEWAY_READ_ONLY" not in env_map and "TASK_GATEWAY_ALLOW_SHELL" not in env_map:
-        updates["TASK_GATEWAY_SECURITY_PROFILE"] = "power"
-        updates["TASK_GATEWAY_ALLOW_SHELL"] = "1"
+        def_prof = "standard" if eff_hub_only_pre else "power"
+        updates["TASK_GATEWAY_SECURITY_PROFILE"] = def_prof
+        updates["TASK_GATEWAY_ALLOW_SHELL"] = "1" if def_prof == "power" else "0"
         updates["TASK_GATEWAY_READ_ONLY"] = "0"
     if args.extra_roots:
         updates["TASK_GATEWAY_EXTRA_ROOTS"] = args.extra_roots
+    if req_hub_only is not None:
+        updates["TASK_GATEWAY_HUB_ONLY"] = "1" if req_hub_only else "0"
     if req_ui_lan is not None:
         updates["TASK_GATEWAY_UI_ALLOW_LAN"] = "1" if req_ui_lan else "0"
     if validated_host_arg:
@@ -1209,13 +1262,17 @@ def _run_up(args: argparse.Namespace) -> int:
         sub_env["TASK_GATEWAY_SECURITY_PROFILE"] = req_profile
         sub_env["TASK_GATEWAY_ALLOW_SHELL"] = "1" if req_profile == "power" else "0"
         sub_env["TASK_GATEWAY_READ_ONLY"] = "1" if req_profile == "readonly" else "0"
+    if req_hub_only is not None:
+        sub_env["TASK_GATEWAY_HUB_ONLY"] = "1" if req_hub_only else "0"
     if args.extra_roots:
         sub_env["TASK_GATEWAY_EXTRA_ROOTS"] = args.extra_roots
     if cli_allow_broad:
         sub_env["TASK_GATEWAY_ALLOW_BROAD_ROOTS"] = "1"
 
+    eff_hub_only = req_hub_only if req_hub_only is not None else cfg.get_hub_only(env_map=env_map)
+    gw_cwd = cfg.ensure_hub_empty_workspace(home_dir) if eff_hub_only else home_dir
     gw_kwargs: dict[str, object] = {
-        "cwd": str(home_dir),
+        "cwd": str(gw_cwd),
         "env": sub_env,
         "stdin": subprocess.DEVNULL,
     }
@@ -1290,13 +1347,21 @@ def _run_up(args: argparse.Namespace) -> int:
                 read_only=read_only_eff,
                 allow_desktop_handoff=allow_desktop_eff,
                 builtin_memory=builtin_memory_eff,
+                hub_only=eff_hub_only,
             )
         )
-        mode_label = (
-            f"READ-ONLY AUDIT ({tools_cnt} MCP tools)"
-            if read_only_eff
-            else (f"POWER MODE ({tools_cnt} MCP tools)" if allow_shell_eff else f"STANDARD SAFE ({tools_cnt} MCP tools)")
-        )
+        if eff_hub_only:
+            mode_label = (
+                f"HUB-ONLY READ-ONLY ({tools_cnt} core native + Hub tools)"
+                if read_only_eff
+                else f"HUB-ONLY ROUTER ({tools_cnt} core native + Hub tools)"
+            )
+        else:
+            mode_label = (
+                f"READ-ONLY AUDIT ({tools_cnt} MCP tools)"
+                if read_only_eff
+                else (f"POWER MODE ({tools_cnt} MCP tools)" if allow_shell_eff else f"STANDARD SAFE ({tools_cnt} MCP tools)")
+            )
 
         mcp_endpoint = f"{effective_public_url}/mcp" if effective_public_url else f"http://127.0.0.1:{port}/mcp"
         print("=" * 64)
@@ -1317,8 +1382,8 @@ def _run_up(args: argparse.Namespace) -> int:
             print(f"  LAN Console    : http://{lan_url_host}:{port}/ui (token login; private LAN/Tailscale CIDRs only)")
         else:
             print(f"  Local Console  : http://127.0.0.1:{port}/ui")
-        print(f"  Workspace      : {ws_str}")
-        if env_map.get("TASK_GATEWAY_EXTRA_ROOTS"):
+        print(f"  Workspace      : {'(none - hub-only mode)' if eff_hub_only else ws_str}")
+        if not eff_hub_only and env_map.get("TASK_GATEWAY_EXTRA_ROOTS"):
             print(f"  Extra Mounts   : {env_map['TASK_GATEWAY_EXTRA_ROOTS']}")
         print(f"  Mode           : {mode_label}")
         print(f"  Token          : hidden in {env_file} (use 'gembridge pair', /ui, --copy-token, or 'gembridge token')")
@@ -1441,6 +1506,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--allow-shell", action="store_true", help="Explicitly run in Power mode (default)")
     p_up.add_argument("--standard", "--strict", dest="standard", action="store_true", help="Run in Standard mode (allowlisted runners only, no arbitrary shell)")
     p_up.add_argument("--read-only", action="store_true", help="Run in strict Read-Only audit mode (zero writes, zero shell)")
+    p_up.add_argument(
+        "--hub-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run as a pure MCP Hub router with no local workspace tools (sets TASK_GATEWAY_HUB_ONLY=1/0; defaults to standard profile on workspace-less init)",
+    )
     p_up.add_argument("--extra-roots", default="", help="Extra named mounts, e.g. 'docs:ro=/path/to/docs;libs=/path/to/libs'")
     p_up.add_argument("--copy-token", action="store_true", help="Copy TASK_GATEWAY_TOKEN to clipboard")
     p_up.add_argument(

@@ -37,8 +37,10 @@ from ..mcp_discovery import _atomic_write_json
 from ..oauth_i18n import render_hub_oauth_callback_html
 from .net_guard import (
     open_pinned_connection,
+    open_pinned_connection_with_fallback,
     read_bounded_response,
     resolve_and_pin_host,
+    resolve_and_pin_hosts,
     strip_url_query_fragment,
     url_origin,
     validate_http_url,
@@ -104,7 +106,7 @@ def _oauth_pinned_request(
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError(f"OAuth HTTP request timed out after {timeout_sec:.1f}s")
-        pinned_ip, port, host, scheme = resolve_and_pin_host(
+        pinned_ips, port, host, scheme = resolve_and_pin_hosts(
             cur_url,
             target_role="oauth",
             primary_url=primary_url,
@@ -118,7 +120,15 @@ def _oauth_pinned_request(
         if parts.query:
             path_q = f"{path_q}?{parts.query}"
 
-        conn = open_pinned_connection(pinned_ip, port, host, scheme, timeout_sec=rem, ssl_ctx=ssl_ctx)
+        conn, _chosen_ip = open_pinned_connection_with_fallback(
+            pinned_ips,
+            port,
+            host,
+            scheme,
+            timeout_sec=rem,
+            deadline=deadline,
+            ssl_ctx=ssl_ctx,
+        )
         try:
             conn.request(method, path_q, body=body, headers=headers)
             resp = conn.getresponse()
@@ -268,7 +278,8 @@ def _probe_www_authenticate(
     timeout_sec: float = 5.0,
 ) -> str:
     try:
-        pinned_ip, port, host, scheme = resolve_and_pin_host(
+        probe_deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        pinned_ips, port, host, scheme = resolve_and_pin_hosts(
             server_url,
             target_role="mcp",
             allow_private_http=allow_private_http,
@@ -289,7 +300,14 @@ def _probe_www_authenticate(
             },
             separators=(",", ":"),
         ).encode("utf-8")
-        conn = open_pinned_connection(pinned_ip, port, host, scheme, timeout_sec=timeout_sec)
+        conn, _chosen_ip = open_pinned_connection_with_fallback(
+            pinned_ips,
+            port,
+            host,
+            scheme,
+            timeout_sec=timeout_sec,
+            deadline=probe_deadline,
+        )
         try:
             conn.request(
                 "POST",

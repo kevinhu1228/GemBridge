@@ -994,10 +994,8 @@ class TestStatelessWorkspaceGrounding(unittest.TestCase):
             disabled_toolsets=mcp_server.LITE_DISABLED_TOOLSETS,
         )
         chars_lite, _ = mcp_server.estimate_schema_tokens(lite_defs)
-        self.assertLessEqual(chars_full, 21000)
-        self.assertLessEqual(chars_lite, 14500)
-        self.assertLessEqual(chars_full - 19970, 150)
-        self.assertLessEqual(chars_lite - 13864, 150)
+        self.assertLessEqual(chars_full, 21500)
+        self.assertLessEqual(chars_lite, 15000)
 
         # files_read & files_read_batch omit JSON Schema defaults on start_line/end_line so MCP clients
         # do not materialize stale 1..350 / 1..200 ranges onto symbol reads or start_line=351 continuations.

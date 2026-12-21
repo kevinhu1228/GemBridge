@@ -28,10 +28,19 @@ import asyncio
 from contextlib import asynccontextmanager
 import functools
 import importlib
+import ipaddress
+import json
+import math
+import os
 from pathlib import Path
+import socket
+import ssl
 import sys
 import threading
+import time
 from typing import Any
+import urllib.parse
+import urllib.request
 
 # Support direct script invocation (`python gateway/task_gateway.py`) as a real `gateway`
 # package member without bare `sys.path.insert(0, str(SCRIPT_DIR))` module duplication.
@@ -165,6 +174,196 @@ _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_APP: Starlette | None = None
 _DEFAULT_CTX: GatewayContext | None = None
 _DEFAULT_HANDLERS: dict[str, Any] = {}
+
+DEFAULT_FUNNEL_KEEPALIVE_SEC = 45.0
+MIN_FUNNEL_KEEPALIVE_SEC = 15.0
+MAX_FUNNEL_KEEPALIVE_SEC = 600.0
+FUNNEL_DOH_CACHE_TTL_SEC = 300.0
+_TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_FUNNEL_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
+    "your-host.",
+    "demo.",
+    "example.",
+    "test.",
+    "box.",
+    "box-",
+    "my-gw.",
+    "gw.",
+)
+_FUNNEL_DOH_ENDPOINTS: tuple[str, ...] = (
+    "https://223.5.5.5/resolve?name={host}&type=1",
+    "https://1.1.1.1/dns-query?name={host}&type=A",
+)
+
+
+def _resolve_funnel_keepalive_sec(
+    ctx: GatewayContext,
+    env_overrides: dict[str, str] | None = None,
+) -> float:
+    """Resolve `TASK_GATEWAY_FUNNEL_KEEPALIVE_SEC` (default `45s`, `0` disables, clamped `15..600s`)."""
+    raw: str | None = None
+    if env_overrides and "TASK_GATEWAY_FUNNEL_KEEPALIVE_SEC" in env_overrides:
+        raw = env_overrides.get("TASK_GATEWAY_FUNNEL_KEEPALIVE_SEC")
+    if raw is None and "TASK_GATEWAY_FUNNEL_KEEPALIVE_SEC" in os.environ:
+        raw = os.environ.get("TASK_GATEWAY_FUNNEL_KEEPALIVE_SEC")
+    if raw is None and ctx.env_file.is_file():
+        try:
+            raw = cfg.parse_env_file(ctx.env_file).get("TASK_GATEWAY_FUNNEL_KEEPALIVE_SEC")
+        except Exception:
+            raw = None
+    s = str(raw if raw is not None else "").strip().lower()
+    if not s:
+        return DEFAULT_FUNNEL_KEEPALIVE_SEC
+    if s in ("0", "off", "false", "no"):
+        return 0.0
+    try:
+        val = float(s)
+    except ValueError:
+        return DEFAULT_FUNNEL_KEEPALIVE_SEC
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return max(MIN_FUNNEL_KEEPALIVE_SEC, min(MAX_FUNNEL_KEEPALIVE_SEC, val))
+
+
+def _extract_active_funnel_host(public_url: str) -> str:
+    """Extract real `<node>.<tailnet>.ts.net` Funnel hostname, ignoring non-Funnel or placeholder URLs."""
+    raw = str(public_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or port not in (None, 443)
+    ):
+        return ""
+    host = str(parsed.hostname or "").strip().lower().rstrip(".")
+    if not host.endswith(".ts.net") or host.count(".") != 3:
+        return ""
+    if "your-host" in host or "your-tailnet" in host or host.startswith(_FUNNEL_PLACEHOLDER_PREFIXES):
+        return ""
+    labels = host.split(".")
+    if any(not lbl or not all(ch.isalnum() or ch == "-" for ch in lbl) for lbl in labels):
+        return ""
+    return host
+
+
+def _is_local_gateway_listening(bind_host: str, bind_port: int) -> bool:
+    """Return True only when a live TCP listener is bound to the local gateway port."""
+    probe_host = "127.0.0.1" if bind_host in ("", "0.0.0.0", "::") else bind_host
+    try:
+        with socket.create_connection((probe_host, int(bind_port)), timeout=0.35):
+            return True
+    except OSError:
+        return False
+
+
+def _resolve_public_funnel_ips(host: str, *, timeout_s: float = 4.5) -> list[str]:
+    """Resolve public Tailscale Funnel ingress IPv4s via IP-literal DoH, bypassing MagicDNS `100.64.0.0/10`."""
+    ssl_ctx = ssl.create_default_context()
+    direct_opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+    )
+    fallback_opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+    )
+    qhost = urllib.parse.quote(host, safe="")
+    for tmpl in _FUNNEL_DOH_ENDPOINTS:
+        url = tmpl.format(host=qhost)
+        for opener in (direct_opener, fallback_opener):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "Accept": "application/dns-json",
+                        "User-Agent": "gembridge-funnel-keepalive",
+                    },
+                )
+                with opener.open(req, timeout=timeout_s) as resp:
+                    payload = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            answers = payload.get("Answer")
+            if not isinstance(answers, list):
+                continue
+            ips: list[str] = []
+            for ans in answers:
+                if not isinstance(ans, dict) or ans.get("type") != 1:
+                    continue
+                ip_txt = str(ans.get("data") or "").strip()
+                try:
+                    ip_obj = ipaddress.ip_address(ip_txt)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(ip_obj, ipaddress.IPv4Address)
+                    and ip_obj.is_global
+                    and ip_obj not in _TAILSCALE_CGNAT_NET
+                    and ip_txt not in ips
+                ):
+                    ips.append(ip_txt)
+                if len(ips) >= 4:
+                    break
+            if ips:
+                return ips
+    return []
+
+
+def _probe_funnel_ingress_ips(
+    host: str,
+    ips: list[str],
+    *,
+    timeout_s: float = 6.0,
+    shutdown_event: threading.Event | None = None,
+) -> int:
+    """Send unauthenticated SNI `HEAD /health` through every public Funnel ingress IP to keep WireGuard warm."""
+    if not host or not ips:
+        return 0
+    ssl_ctx = ssl.create_default_context()
+    req_bytes = (
+        f"HEAD /health HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"User-Agent: gembridge-funnel-keepalive\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii")
+    ok_count = 0
+    for ip in ips:
+        if shutdown_event is not None and shutdown_event.is_set():
+            break
+        raw_sock: socket.socket | None = None
+        tls_sock: ssl.SSLSocket | None = None
+        try:
+            raw_sock = socket.create_connection((ip, 443), timeout=timeout_s)
+            tls_sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=host)
+            raw_sock = None
+            tls_sock.settimeout(timeout_s)
+            tls_sock.sendall(req_bytes)
+            first_line = tls_sock.recv(256).splitlines()[:1]
+            if first_line and b" 200 " in first_line[0]:
+                ok_count += 1
+        except OSError:
+            pass
+        finally:
+            if tls_sock is not None:
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+            if raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+    return ok_count
 
 
 def _build_brand_routes() -> list[Route]:
@@ -328,12 +527,55 @@ def create_app(
 
             await asyncio.gather(_warm_dialect(), _warm_rg(), return_exceptions=True)
 
+        async def _funnel_keepalive_loop() -> None:
+            cached_host = ""
+            cached_ips: list[str] = []
+            cache_exp = 0.0
+            try:
+                await asyncio.wait_for(ctx.shutdown_event.wait(), timeout=1.5)
+                return
+            except asyncio.TimeoutError:
+                pass
+            while not ctx.shutdown_event.is_set():
+                interval_s = _resolve_funnel_keepalive_sec(ctx, env_overrides)
+                if interval_s <= 0.0:
+                    wait_s = 60.0
+                else:
+                    wait_s = interval_s
+                    host = _extract_active_funnel_host(ctx.runtime.get_public_url())
+                    if host and await asyncio.to_thread(
+                        _is_local_gateway_listening, ctx.bind_host, ctx.bind_port
+                    ):
+                        now_m = time.monotonic()
+                        if host != cached_host or not cached_ips or now_m >= cache_exp:
+                            fresh_ips = await asyncio.to_thread(_resolve_public_funnel_ips, host)
+                            if fresh_ips:
+                                cached_host = host
+                                cached_ips = fresh_ips
+                                cache_exp = now_m + FUNNEL_DOH_CACHE_TTL_SEC
+                            elif host != cached_host:
+                                cached_host = host
+                                cached_ips = []
+                        if cached_ips:
+                            await asyncio.to_thread(
+                                _probe_funnel_ingress_ips,
+                                host,
+                                list(cached_ips),
+                                shutdown_event=ctx.shutdown_event,
+                            )
+                try:
+                    await asyncio.wait_for(ctx.shutdown_event.wait(), timeout=wait_s)
+                    return
+                except asyncio.TimeoutError:
+                    continue
+
         local_prewarm_task = asyncio.create_task(_prewarm_local_runtime())
+        funnel_keepalive_task = asyncio.create_task(_funnel_keepalive_loop())
         try:
             yield
         finally:
             ctx.shutdown_event.set()
-            for bg_task in (prewarm_task, local_prewarm_task):
+            for bg_task in (prewarm_task, local_prewarm_task, funnel_keepalive_task):
                 if bg_task is not None and not bg_task.done():
                     bg_task.cancel()
                     try:

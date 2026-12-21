@@ -8,7 +8,7 @@
 
 [English](https://github.com/mingzi206-gh/GemBridge/blob/main/README.md) | **简体中文** | [繁體中文](https://github.com/mingzi206-gh/GemBridge/blob/main/README_zh-TW.md) | [日本語](https://github.com/mingzi206-gh/GemBridge/blob/main/README_ja.md) | [Español](https://github.com/mingzi206-gh/GemBridge/blob/main/README_es.md) | [한국어](https://github.com/mingzi206-gh/GemBridge/blob/main/README_ko.md) | [安全策略](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) | [更新日志](https://github.com/mingzi206-gh/GemBridge/blob/main/CHANGELOG.md)
 
-GemBridge 让 **Gemini 网页端**、**Claude 网页端**、**Meta Muse** 等云端 AI 通过 HTTPS 直接读写并测试你本机的代码仓库，即使没有原生桌面端也能工作。它基于 Python 3.11+（仅 2 个核心依赖），内置改前自动快照、一键回滚与本机控制面板 `http://127.0.0.1:8787/ui`。
+GemBridge 让 **Gemini 网页端**、**Claude 网页端**、**Meta Muse** 等云端 AI 通过 HTTPS 安全读写并测试你本机的代码仓库，还能与本地编程智能体无损接力。它基于 Python 3.11+（仅 2 个核心依赖），内置改前自动快照、一键回滚与本机控制面板 `http://127.0.0.1:8787/ui`。
 
 ![GemBridge 实机演示：6 语控制面板、2 分钟配对码、权限热切换、本地与在线 MCP 聚合及联邦、自动快照 Diff 与一键回滚](https://raw.githubusercontent.com/mingzi206-gh/GemBridge/main/assets/demo.gif)
 
@@ -20,7 +20,7 @@ GemBridge 让 **Gemini 网页端**、**Claude 网页端**、**Meta Muse** 等云
 uvx gembridge up
 ```
 
-首次运行会自动在浏览器打开本机 `/ui` 初始化引导以选择工作区与安全模式（传 `--no-open` 可跳过自动打开；完整参数见 [CLI 参考文档](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md)）。
+首次运行会自动在浏览器打开本机 `/ui` 初始化引导以选择工作区（也可跳过目录选择，直接作为纯 MCP Hub 路由运行）与安全模式（传 `--no-open` 可跳过自动打开；完整参数见 [CLI 参考文档](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md)）。
 
 如需严格只读审计模式，请运行 `uvx gembridge up --workspace /path/to/code --read-only`。日常使用或注册系统后台服务推荐持久化安装：`pip install gembridge`（可选 `pip install "gembridge[office]"` 支持 `.xlsx`/`.docx`/`.pdf`）。
 
@@ -34,12 +34,22 @@ uvx gembridge up
 
 ## 核心特性
 
-- **原生远程 MCP（`/mcp`）**：基于 Streamable HTTP，通过 Tailscale Funnel、`cloudflared` 或自建 HTTPS 代理直连 Gemini Web MCP、Claude 网页端与 Meta Muse。
-- **OAuth 2.1 + 一次性配对码**：2 分钟一次性配对码、PKCE 与 RFC 7591 机密客户端动态注册（DCR），让主 Token 永不进入浏览器表单。
-- **纯本机回环控制面板（`/ui`）**：任何经由公网代理或隧道的请求一律返回 `404`，无头 Linux 可按需开启带私网白名单与 Token 登录的 `--ui-lan`。
-- **三档权限与自动快照**：支持在 `/ui` 热切换 `power` / `standard` / `readonly` 或走 `/mcp/ro`，改前自动快照、支持 Diff 回滚与凭据脱敏。
-- **统一 MCP 聚合（MCP Hub）**：聚合本地 `stdio` 与远程 HTTP MCP（含多机联邦），支持 `direct`/`catalog` 分流与零配置 SWR 工具缓存刷新。
-- **Gemini 网页端增强**：内置 `ImageContent` 视觉/系统离线 OCR 兜底、渐进式项目规则与技能加载、SQLite 持久记忆及多客户端协作板。
+- **网页 AI <-> 本地编程智能体无损接力**：在 **Gemini / Claude 网页端**规划或独立审查，通过共享协作板（`collab_board`）、文件租约与实时 Git Diff 核验无缝交接给 **Claude Code、Codex、OpenCode、Cursor 或 Antigravity** 执行。
+- **原生远程 MCP（`/mcp`）与 OAuth 2.1**：基于 Streamable HTTP，通过 Tailscale Funnel、`cloudflared` 或自建 HTTPS 代理直连 Gemini 网页端、Claude 网页端与 Meta Muse，支持 2 分钟一次性配对码与 PKCE。
+- **纯本机回环控制面板（`/ui`）**：本地 6 语控制面板对任何经由公网代理或隧道的请求一律返回 `404`，无头 Linux 可按需开启带私网白名单与 Token 登录的 `--ui-lan`。
+- **三档权限、自动快照与凭据脱敏**：支持在 `/ui` 热切换 `power` / `standard` / `readonly` 或走 `/mcp/ro`，改前自动快照、支持一键 Diff 回滚与 32 类凭据脱敏。
+- **统一 MCP Hub 与纯路由模式**：聚合本地 `stdio` 与远程 HTTP MCP（含多机联邦及一键免工作区纯 Hub 路由模式），支持 `direct`/`catalog` 分流、1-RTT 批量串行调用与 SWR 缓存刷新。
+- **Gemini 网页端增强**：内置 1-RTT 视觉回读及 `ImageContent` 视觉/系统离线 OCR 兜底、渐进式项目规则与技能加载，以及 SQLite FTS5 持久记忆。
+
+<details>
+<summary><strong>已经在用 Gemini 桌面客户端或 GitHub 网页集成？为什么还需要 GemBridge？</strong></summary>
+
+- **未提交脏工作区与真实本地测试执行器**：无需先提交推送即可直接查看实时 `git diff`，并在本机运行 `pytest`、`npm`、`cargo` 及本地开发服务器验证改动。
+- **跨厂商网页 AI <-> 本地编程智能体接力**：在同一块共享协作板上串联 Gemini / Claude 网页端的架构推演、独立 Diff 审查与 Claude Code、Codex、OpenCode、Cursor、Antigravity 的高速落地。
+- **多机 MCP Hub 聚合与纯路由模式**：把本机 `stdio` 与远端 GPU 工作站 / VPS / NAS 上的 HTTP MCP 汇聚到同一入口，或一键以零本地目录的纯 MCP Hub 路由器运行。
+- **32 类凭据自动脱敏与一键快照回滚**：改前自动生成文件快照、PathJail 敏感路径硬隔离，并原生支持 Google Workspace 企业账号与全操作系统/全地区浏览器接入。
+
+</details>
 
 ## 权限模式
 
@@ -54,51 +64,49 @@ uvx gembridge up
 > [!WARNING]
 > **安全边界与服务商政策**：将 Gemini 或任何云端客户端接入 GemBridge 不会改变服务商条款、配额或风控策略；请遵守限流/`429` 信号，切勿通过轮换账号或 API Key 拼凑额度。
 > 请从最小权限起步（`/mcp/ro` 或 `gembridge pair --read-only`），将主 Token 视为本机开发访问凭据（切勿提交 `gateway.env`），疑似泄露时立即开启 **暂停写入**（`423 Locked`）并执行 `gembridge rotate-token`。
-> 路径护栏用于防误操作而非多租户沙箱；运行定时、无人值守或多客户端协作任务前，请先阅读 [`SECURITY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md) 与 [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md)。
+> 路径护栏用于防误操作而非多租户沙箱；运行定时、无人值守或多客户端协作任务前，请先阅读 [`SECURITY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/SECURITY.md)、[`docs/SECURITY-AND-LIMITS.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/SECURITY-AND-LIMITS.md) 与 [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md)。
 
 <details>
-<summary><strong>IDE 与 CLI 客户端一键复制配置片段（Claude Code、Cursor、VS Code、Gemini CLI）</strong></summary>
+<summary><strong>IDE 与 CLI 客户端一键复制配置片段（Claude Code、Codex CLI、OpenCode、Cursor、VS Code、Gemini CLI）</strong></summary>
 
 将 `https://YOUR-HOST/mcp` 替换为你的隧道或 tailnet 地址（只读场景改为 `/mcp/ro`）。支持 OAuth 2.1 的客户端可省略 `headers` 并用 `gembridge pair` 授权。**Gemini macOS 客户端本地 MCP** 见 [`examples/gemini-macos/README.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/examples/gemini-macos/README.md)。
 
 **Claude Code**（`.mcp.json`，或执行 `claude mcp add --transport http gembridge https://YOUR-HOST/mcp`）：
 
 ```json
-{
-  "mcpServers": {
-    "gembridge": { "type": "http", "url": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer ${TASK_GATEWAY_TOKEN}" } }
-  }
-}
+{ "mcpServers": { "gembridge": { "type": "http", "url": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer ${TASK_GATEWAY_TOKEN}" } } } }
+```
+
+**Codex CLI**（`~/.codex/config.toml`，或执行 `codex mcp add gembridge --url https://YOUR-HOST/mcp --bearer-token-env-var TASK_GATEWAY_TOKEN`）：
+
+```toml
+[mcp_servers.gembridge]
+url = "https://YOUR-HOST/mcp"
+bearer_token_env_var = "TASK_GATEWAY_TOKEN"
+```
+
+**OpenCode**（`opencode.json`，如需自动走 OAuth 2.1 可省略 `"oauth": false` 与 `"headers"`）：
+
+```json
+{ "$schema": "https://opencode.ai/config.json", "mcp": { "servers": { "gembridge": { "type": "remote", "url": "https://YOUR-HOST/mcp", "oauth": false, "headers": { "Authorization": "Bearer {env:TASK_GATEWAY_TOKEN}" } } } } }
 ```
 
 **Cursor**（`.cursor/mcp.json`）：
 
 ```json
-{
-  "mcpServers": {
-    "gembridge": { "url": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer ${env:TASK_GATEWAY_TOKEN}" } }
-  }
-}
+{ "mcpServers": { "gembridge": { "url": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer ${env:TASK_GATEWAY_TOKEN}" } } } }
 ```
 
 **VS Code / Copilot**（`.vscode/mcp.json`，自动支持 OAuth 2.1）：
 
 ```json
-{
-  "servers": {
-    "gembridge": { "type": "http", "url": "https://YOUR-HOST/mcp" }
-  }
-}
+{ "servers": { "gembridge": { "type": "http", "url": "https://YOUR-HOST/mcp" } } }
 ```
 
 **Gemini CLI**（`.gemini/settings.json`，Streamable HTTP 使用 `httpUrl`）：
 
 ```json
-{
-  "mcpServers": {
-    "gembridge": { "httpUrl": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer $TASK_GATEWAY_TOKEN" }, "trust": true }
-  }
-}
+{ "mcpServers": { "gembridge": { "httpUrl": "https://YOUR-HOST/mcp", "headers": { "Authorization": "Bearer $TASK_GATEWAY_TOKEN" }, "trust": true } } }
 ```
 
 客户端侧免确认白名单：Claude Code `permissions.allow: ["mcp__gembridge__*"]`、Cursor Auto-Run / MCP 白名单、VS Code `chat.tools.autoApprove`、Gemini CLI `"trust": true`。
@@ -107,9 +115,10 @@ uvx gembridge up
 
 ## 文档索引
 
-- [`docs/CLI-REFERENCE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md)：全部 10 个 CLI 子命令、`--no-open`、`--public-url`、`[office]` 扩展、系统后台服务与自检命令。
-- [`docs/CONFIGURATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CONFIGURATION.md)：完整 `gateway.env` 参数清单、按需开启护栏、项目规则/信任门禁/`@skill:` 技能空间与视觉/OCR 兜底配置。
-- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md)：`@Gembridge` 激活排障、2 步减少弹窗设置、Chat 与 Task 模式对比、`ImageContent` 兜底、长对话防断连与上下文去重及 `local-architect` 技能说明。
+- [`docs/CLI-REFERENCE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CLI-REFERENCE.md)：全部 10 个 CLI 子命令、纯 MCP Hub 路由模式（`--hub-only`）、`--no-open`、`--public-url`、`[office]` 扩展与系统后台服务。
+- [`docs/CONFIGURATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/CONFIGURATION.md)：完整 `gateway.env` 参数清单、`TASK_GATEWAY_HUB_ONLY`、按需开启护栏、项目规则/信任门禁/`@skill:` 技能空间与视觉/OCR 兜底配置。
+- [`docs/GEMINI-WEB-GUIDE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/GEMINI-WEB-GUIDE.md)：`@Gembridge` 激活排障、Gemini 网页端 <-> 本地编程智能体接力、1-RTT 提速、`ImageContent` 兜底与官方桌面端对比 FAQ。
+- [`docs/SECURITY-AND-LIMITS.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/SECURITY-AND-LIMITS.md)：工程安全契约手册，涵盖三档权限、PathJail 与命令参数正向白名单、32 类凭据脱敏、双层 SSRF 多 IP 校验、`/ui` 代理 `404` 熔断及负载/LRU 硬上限。
 - [`docs/ARCHITECTURE.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/ARCHITECTURE.md)：系统架构图、端点与隔离边界、云端省流与提速设计及内部模块地图（另见 [`CONTRIBUTING.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/CONTRIBUTING.md)）。
 - [`docs/PROVIDER-POLICY.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/PROVIDER-POLICY.md)：云端服务商条款、安全使用准则、并发限制与账号保护说明。
 - [`docs/MULTI-DEVICE-FEDERATION.md`](https://github.com/mingzi206-gh/GemBridge/blob/main/docs/MULTI-DEVICE-FEDERATION.md)：通过 MCP Hub 挂载 Tailscale 或局域网内其他设备的 GemBridge `/mcp` 或 `/mcp/ro`。

@@ -36,7 +36,7 @@ except ImportError:
     try:
         from gateway import __version__ as _PKG_VERSION
     except ImportError:
-        _PKG_VERSION = "0.12.4"
+        _PKG_VERSION = "0.12.5"
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -137,6 +137,7 @@ def _probe_port_and_local_api(port: int, host: str = "127.0.0.1") -> tuple[str, 
                                         "ok": bool(ov.get("ok")),
                                         "setup_required": bool(ov.get("setup_required")),
                                         "security_profile": ov.get("security_profile"),
+                                        "hub_only": bool(ov.get("hub_only", False)),
                                         "mcp_tools_count": ov.get("mcp_tools_count"),
                                         "mcp_url": ov.get("mcp_url"),
                                         "public_url": ov.get("public_url"),
@@ -642,11 +643,21 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                 )
             )
 
-    # 5. Workspace & extra mounts safety
+    # 5. Workspace & extra mounts safety (skipped in hub-only mode)
+    hub_only = _setting("TASK_GATEWAY_HUB_ONLY", "0").lower() in ("1", "true", "yes", "on")
     allow_broad = _setting("TASK_GATEWAY_ALLOW_BROAD_ROOTS", "0").lower() in ("1", "true", "yes", "on")
     ws_raw = _setting("TASK_GATEWAY_WORKSPACE_ROOT", "") or _setting("LSM_WORKSPACE_ROOT", "")
     extra_raw = _setting("TASK_GATEWAY_EXTRA_ROOTS", "")
-    if not env_exists and not ws_raw:
+    if hub_only:
+        checks.append(
+            _mk_check(
+                "config.workspace",
+                "pass",
+                "Hub-only mode active (no local workspace required)",
+                meta={"hub_only": True},
+            )
+        )
+    elif not env_exists and not ws_raw:
         checks.append(
             _mk_check(
                 "config.workspace",
@@ -831,37 +842,47 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
     # 7. Tunnel / public origin readiness
     checks.append(_check_tunnels(_setting("TASK_GATEWAY_PUBLIC_URL", "")))
 
-    # 8. Local toolchain readiness
-    rg_info = _detect_rg_details(home)
-    git_bin = shutil.which("git")
-    optional_tools = {name: shutil.which(name) for name in ("node", "uv", "go", "cargo")}
-    present_opt = [k for k, v in optional_tools.items() if v]
-    tc_meta = {"rg": rg_info, "git": git_bin, "optional": optional_tools}
-    rg_label = rg_info["real_rg"] or "missing (Python fallback active)"
-    if rg_info["windows_shim_kind"]:
-        rg_label += f" [{rg_info['windows_shim_kind']}]"
-    if rg_info["real_rg"] and git_bin:
+    # 8. Local toolchain readiness (skipped in hub-only mode)
+    if hub_only:
         checks.append(
             _mk_check(
                 "toolchain.local",
                 "pass",
-                f"git & rg available; optional: {', '.join(present_opt) or 'none'}",
-                detail=f"rg={rg_label}; git={git_bin}",
-                meta=tc_meta,
+                "Skipped in hub-only mode (no local workspace tools)",
+                meta={"hub_only": True},
             )
         )
     else:
-        missing_core = [name for name, found in (("rg", rg_info["real_rg"]), ("git", git_bin)) if not found]
-        checks.append(
-            _mk_check(
-                "toolchain.local",
-                "warn",
-                f"Missing {', '.join(missing_core)} (optional: {', '.join(present_opt) or 'none'})",
-                detail=f"rg={rg_label}; git={git_bin or 'missing'}",
-                hint="Install ripgrep (optional; Python fallback works) and git for full repository tooling.",
-                meta=tc_meta,
+        rg_info = _detect_rg_details(home)
+        git_bin = shutil.which("git")
+        optional_tools = {name: shutil.which(name) for name in ("node", "uv", "go", "cargo")}
+        present_opt = [k for k, v in optional_tools.items() if v]
+        tc_meta = {"rg": rg_info, "git": git_bin, "optional": optional_tools}
+        rg_label = rg_info["real_rg"] or "missing (Python fallback active)"
+        if rg_info["windows_shim_kind"]:
+            rg_label += f" [{rg_info['windows_shim_kind']}]"
+        if rg_info["real_rg"] and git_bin:
+            checks.append(
+                _mk_check(
+                    "toolchain.local",
+                    "pass",
+                    f"git & rg available; optional: {', '.join(present_opt) or 'none'}",
+                    detail=f"rg={rg_label}; git={git_bin}",
+                    meta=tc_meta,
+                )
             )
-        )
+        else:
+            missing_core = [name for name, found in (("rg", rg_info["real_rg"]), ("git", git_bin)) if not found]
+            checks.append(
+                _mk_check(
+                    "toolchain.local",
+                    "warn",
+                    f"Missing {', '.join(missing_core)} (optional: {', '.join(present_opt) or 'none'})",
+                    detail=f"rg={rg_label}; git={git_bin or 'missing'}",
+                    hint="Install ripgrep (optional; Python fallback works) and git for full repository tooling.",
+                    meta=tc_meta,
+                )
+            )
 
     # 9. State files readability & integrity
     state_dir = home / "state"
@@ -869,17 +890,60 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
     jobs_st, jobs_msg = _check_sqlite_db(state_dir / "task_jobs.db")
     hub_path = home / "mcp_hub.json"
     hub_st, hub_msg = "absent", "not yet created"
+    hub_enabled_cnt = 0
     if hub_path.is_file():
         try:
             hub_data = json.loads(hub_path.read_text(encoding="utf-8"))
             if isinstance(hub_data, dict):
                 servers = hub_data.get("servers")
-                cnt = len(servers) if isinstance(servers, (dict, list)) else 0
-                hub_st, hub_msg = "ok", f"valid JSON ({cnt} configured MCP Hub server(s))"
+                if isinstance(servers, dict):
+                    cnt = len(servers)
+                    hub_enabled_cnt = sum(
+                        1 for v in servers.values() if isinstance(v, dict) and v.get("enabled", True)
+                    )
+                elif isinstance(servers, list):
+                    cnt = len(servers)
+                    hub_enabled_cnt = sum(
+                        1 for v in servers if isinstance(v, dict) and v.get("enabled", True)
+                    )
+                else:
+                    cnt = 0
+                hub_st, hub_msg = "ok", f"valid JSON ({cnt} configured MCP Hub server(s), {hub_enabled_cnt} enabled)"
             else:
                 hub_st, hub_msg = "fail", "mcp_hub.json root is not a JSON object"
         except Exception as exc:
             hub_st, hub_msg = "fail", f"invalid JSON: {exc}"
+
+    if hub_only:
+        if hub_st == "fail":
+            checks.append(
+                _mk_check(
+                    "hub.downstream",
+                    "fail",
+                    f"Downstream MCP Hub config invalid: {hub_msg}",
+                    hint=f"Fix JSON syntax in {hub_path}.",
+                    meta={"hub_only": True, "enabled_servers": 0},
+                )
+            )
+        elif hub_enabled_cnt == 0:
+            checks.append(
+                _mk_check(
+                    "hub.downstream",
+                    "warn",
+                    f"Hub-only mode has no enabled downstream MCP servers ({hub_msg})",
+                    hint=f"Add remote/stdio downstream MCP servers via /ui -> MCP Hub or {hub_path}.",
+                    meta={"hub_only": True, "enabled_servers": 0},
+                )
+            )
+        else:
+            checks.append(
+                _mk_check(
+                    "hub.downstream",
+                    "pass",
+                    f"Hub-only downstream config ready ({hub_enabled_cnt} enabled server(s))",
+                    meta={"hub_only": True, "enabled_servers": hub_enabled_cnt},
+                )
+            )
 
     state_meta = {
         "oauth_db": {"status": oauth_st, "detail": oauth_msg},

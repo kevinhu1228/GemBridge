@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import functools
@@ -43,8 +44,10 @@ from .net_guard import (
     MAX_HTTP_RESPONSE_BYTES,
     _PROTOCOL_MANAGED_HEADERS,
     open_pinned_connection,
+    open_pinned_connection_with_fallback,
     read_bounded_response,
     resolve_and_pin_host,
+    resolve_and_pin_hosts,
     url_origin,
     validate_http_headers,
     validate_http_url,
@@ -339,6 +342,49 @@ class _KeepAlivePool:
         )
         return conn, False
 
+    def checkout_idle_any(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        pinned_ips: Sequence[str],
+        timeout_sec: float,
+    ) -> tuple[http.client.HTTPConnection | None, str]:
+        """Return `(conn, chosen_ip)` for the first validated candidate IP with a fresh pooled socket."""
+        now = time.monotonic()
+        expired: list[http.client.HTTPConnection] = []
+        found: tuple[http.client.HTTPConnection, str] | None = None
+        with self._lock:
+            for cand_ip in pinned_ips:
+                origin_key = (scheme, host, port, cand_ip)
+                bucket = self._idle.get(origin_key)
+                if bucket is None:
+                    continue
+                while bucket:
+                    conn, ts = bucket.pop()
+                    if (now - ts) <= self._max_age_sec and getattr(conn, "sock", None) is not None:
+                        conn.timeout = max(0.5, float(timeout_sec))
+                        try:
+                            conn.sock.settimeout(conn.timeout)
+                        except OSError:
+                            pass
+                        if bucket:
+                            self._idle.move_to_end(origin_key)
+                        else:
+                            self._idle.pop(origin_key, None)
+                        found = (conn, cand_ip)
+                        break
+                    expired.append(conn)
+                if found is not None:
+                    break
+                self._idle.pop(origin_key, None)
+        for old_c in expired:
+            try:
+                old_c.close()
+            except Exception:
+                pass
+        return found if found is not None else (None, "")
+
     def checkin(self, origin_key: tuple[str, str, int, str], conn: http.client.HTTPConnection) -> None:
         if getattr(conn, "sock", None) is None:
             try:
@@ -420,7 +466,7 @@ def _send_http_once(
     if rem <= 0:
         raise TimeoutError(f"MCP HTTP request timed out after {timeout_sec:.1f}s")
 
-    pinned_ip, port, host, scheme = resolve_and_pin_host(
+    pinned_ips, port, host, scheme = resolve_and_pin_hosts(
         target_url,
         target_role="mcp",
         allow_private_http=allow_private_http,
@@ -429,14 +475,33 @@ def _send_http_once(
         self_public_url=self_public_url,
     )
     parts = urllib.parse.urlsplit(target_url)
-    origin_key = (scheme, host, port, pinned_ip)
     path_q = parts.path or "/"
     if parts.query:
         path_q = f"{path_q}?{parts.query}"
 
-    conn, from_pool = pool.checkout(origin_key, rem)
-    if abort_handle is not None:
-        abort_handle.bind(conn)
+    bind_fn = abort_handle.bind if abort_handle is not None else None
+    aborted_fn = (lambda: abort_handle.aborted) if abort_handle is not None else None
+
+    pooled_conn, chosen_ip = pool.checkout_idle_any(scheme, host, port, pinned_ips, rem)
+    if pooled_conn is not None:
+        conn = pooled_conn
+        from_pool = True
+        if bind_fn is not None:
+            bind_fn(conn)
+    else:
+        from_pool = False
+        conn, chosen_ip = open_pinned_connection_with_fallback(
+            pinned_ips,
+            port,
+            host,
+            scheme,
+            timeout_sec=rem,
+            deadline=deadline,
+            ssl_ctx=pool._ssl_ctx,
+            bind_conn=bind_fn,
+            is_aborted=aborted_fn,
+        )
+    origin_key = (scheme, host, port, chosen_ip)
     reusable = False
     try:
         try:
@@ -453,9 +518,19 @@ def _send_http_once(
             rem2 = deadline - time.monotonic()
             if rem2 <= 0:
                 raise TimeoutError(f"MCP HTTP request timed out after {timeout_sec:.1f}s")
-            conn = open_pinned_connection(pinned_ip, port, host, scheme, timeout_sec=rem2, ssl_ctx=pool._ssl_ctx)
-            if abort_handle is not None:
-                abort_handle.bind(conn)
+            retry_ips = [ip for ip in pinned_ips if ip != chosen_ip] + [chosen_ip]
+            conn, chosen_ip = open_pinned_connection_with_fallback(
+                retry_ips,
+                port,
+                host,
+                scheme,
+                timeout_sec=rem2,
+                deadline=deadline,
+                ssl_ctx=pool._ssl_ctx,
+                bind_conn=bind_fn,
+                is_aborted=aborted_fn,
+            )
+            origin_key = (scheme, host, port, chosen_ip)
             conn.request(method, path_q, body=body_bytes, headers=req_headers)
             resp = conn.getresponse()
 

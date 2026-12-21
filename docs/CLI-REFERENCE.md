@@ -11,6 +11,9 @@ Run `gembridge --version` (`-V`) to inspect the installed version.
 uvx gembridge up
 uvx gembridge up --workspace /path/to/your/code
 
+# Run as a folderless Pure MCP Hub Router (aggregates local stdio + remote HTTP MCPs only)
+uvx gembridge up --hub-only
+
 # Optional: include hardened .xlsx / .docx / .pdf support (office_read & office_write)
 uvx "gembridge[office]" up --workspace /path/to/your/code
 
@@ -31,15 +34,23 @@ uvx --from git+https://github.com/mingzi206-gh/GemBridge.git gembridge up --work
 
 Installing `gembridge[office]` adds `openpyxl`, `python-docx`, and `pypdf` for `office_read` and `office_write` (read/write `.xlsx` and `.docx`, read `.pdf`) with streaming zip-bomb caps, OOXML `.rels` and `[Content_Types].xml` inspection (preserving benign `http`/`https`/`mailto` links), Excel formula/DDE guards, and binary pre-mutation checkpoints. It adds 2 tools in `power`/`standard` (26 / 24 total) and 1 read-only tool in `readonly` (16 total) while keeping core strictly 2 dependencies.
 
+### Pure MCP Hub Router Mode (Zero Local Folder)
+
+If you want to bridge local `stdio` MCP servers (such as `playwright`, `chrome-devtools`, or `context7`) and remote/federated HTTP MCP servers to cloud AI clients **without exposing any local repository folder**:
+
+- **1-click in `/ui` (no CLI flags needed)**: Run `uvx gembridge up` and click **"Skip folder (use as MCP Hub router only)"** in the First-Run Setup Wizard, or toggle Pure MCP Hub Router mode anytime under `/ui` -> **Workspace**.
+- **CLI / Headless flags**: Pass `--hub-only` to `gembridge up` (or set `TASK_GATEWAY_HUB_ONLY=1` in `gateway.env`), and `--no-hub-only` to exit Hub-Only mode from the CLI.
+- **Isolation & reversibility**: While Hub-Only mode is active, GemBridge binds its internal runtime root to an isolated empty `0700` directory (`<LAGK_HOME>/hub_empty_workspace`, never `<LAGK_HOME>` itself), exposes configured MCP Hub tools plus async `hub_*` job polling (`job_status`, `job_list`, `job_cancel`; clamped cleanly on `/mcp/ro` and `--read-only`), and rejects local workspace `/v1/*` and `POST /jobs` calls post-auth with `403` (`code: "hub_only"`). Any previously saved workspace path in `gateway.env` is preserved, and you can attach a folder or switch back live in `/ui` (**Attach Folder...**) without restarting.
+
 ### Installing via a Coding Agent
 
-Paste the repository URL into Antigravity, Claude Code, Codex, or Cursor and ask it to install and verify `GemBridge`. The repository [`AGENTS.md`](../AGENTS.md) contract requires the agent to ask which workspace folder and security profile you want before configuring anything.
+Paste the repository URL into Antigravity, Claude Code, Codex, OpenCode, or Cursor and ask it to install and verify `GemBridge`. The repository [`AGENTS.md`](../AGENTS.md) contract requires the agent to ask which workspace folder (or Hub-Only mode) and security profile you want before configuring anything.
 
 ## Subcommand Reference
 
 | Command | Purpose |
 | :--- | :--- |
-| `gembridge up` | Initialize if needed, start the gateway and HTTPS tunnel (`--workspace`, `--port`, `--tunnel`, `--tunnel-protocol`, `--public-url`, `--setup`, `--standard`, `--read-only`, `--ui-lan`, `--host`, `--ui-cidrs`, `--extra-roots`, `--open`, `--no-open`, `--copy-token`) |
+| `gembridge up` | Initialize if needed, start the gateway and HTTPS tunnel (`--workspace`, `--hub-only`, `--no-hub-only`, `--port`, `--tunnel`, `--tunnel-protocol`, `--public-url`, `--setup`, `--standard`, `--read-only`, `--ui-lan`, `--host`, `--ui-cidrs`, `--extra-roots`, `--open`, `--no-open`, `--copy-token`) |
 | `gembridge stop` | Stop a running GemBridge process tree cleanly |
 | `gembridge restart` | Restart the managed GemBridge gateway |
 | `gembridge status` | Check supervisor PID, local `/health` status, and recent stderr logs |
@@ -47,7 +58,7 @@ Paste the repository URL into Antigravity, Claude Code, Codex, or Cursor and ask
 | `gembridge pair` | Generate a 2-minute single-use `XXXX-XXXX` OAuth pairing code (`--read-only`, `--profile`, `--json`, `--home`, `--port`) |
 | `gembridge token` | Copy `TASK_GATEWAY_TOKEN` to the local clipboard without printing it (`--home`) |
 | `gembridge rotate-token` | Atomically generate a fresh 64-hex `TASK_GATEWAY_TOKEN` with owner-only ACLs |
-| `gembridge doctor` | Run built-in local health, ACL, workspace, tunnel, and DB checks (`--json`, `--live`, `--home`) |
+| `gembridge doctor` | Run built-in local health, ACL, workspace/Hub-Only, tunnel, and DB checks (`--json`, `--live`, `--home`) |
 | `gembridge service` | Manage OS background services: `install`, `uninstall`, `status`, or `render` (Windows Task Scheduler, Linux `systemd --user`, macOS `launchd`; install requires persistent `pip install` or `uv tool install`, not an ephemeral `uvx` cache) |
 
 Source checkouts also support passthrough wrappers `gembridge init` (runs `init.py`) and `gembridge verify` (runs `verify.py`).
@@ -57,7 +68,7 @@ Source checkouts also support passthrough wrappers `gembridge init` (runs `init.
 On first launch, `gembridge up`:
 
 1. Initializes `~/.local-agent-gateway` (or `--home`) and generates a 64-hex `TASK_GATEWAY_TOKEN` with owner-only file ACLs.
-2. When no workspace is configured yet (first-run Setup Wizard), opens `http://127.0.0.1:8787/ui` in your default browser automatically so you can pick a workspace and security profile (pass `--no-open` to suppress auto-opening; auto-open is also skipped automatically in headless, SSH, and CI environments).
+2. When neither a workspace nor `--hub-only` is configured yet (first-run Setup Wizard), opens `http://127.0.0.1:8787/ui` in your default browser automatically so you can pick a workspace (or click **"Skip folder (use as MCP Hub router only)"**) and a security profile (pass `--no-open` to suppress auto-opening; auto-open is also skipped automatically in headless, SSH, and CI environments).
 3. Starts the local gateway and HTTPS tunnel (`--tunnel auto` respects any configured custom `--public-url`, otherwise prefers Tailscale Funnel over `cloudflared`), hot-syncs the live tunnel URL to `/ui` without writing ephemeral `trycloudflare.com` URLs into `gateway.env`, and prints your `/mcp` URL, `/ui` URL, and next-step connect hint.
 
 ### Common `gembridge up` Examples
@@ -65,6 +76,7 @@ On first launch, `gembridge up`:
 ```bash
 gembridge up                                            # First run opens loopback /ui Setup Wizard
 gembridge up --no-open                                  # Suppress browser auto-open on first run
+gembridge up --hub-only                                 # Folderless Pure MCP Hub Router mode
 gembridge up --workspace /path/to/your/code             # Power mode (default, 24 tools; 26 with [office])
 gembridge up --workspace /path/to/your/code --standard  # Standard mode (22 allowlisted tools, no shell)
 gembridge up --workspace /path/to/your/code --read-only # Read-only mode (15 read-only tools)
@@ -77,7 +89,8 @@ gembridge up --workspace /path/to/your/code --tunnel none --read-only
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--workspace <path>` | *(Setup Wizard)* | Code workspace folder to expose. Omit on first run to open `/ui` Setup Wizard. |
+| `--workspace <path>` | *(Setup Wizard)* | Code workspace folder to expose. Omit on first run to open `/ui` Setup Wizard (or combine with `--hub-only` for folderless routing). |
+| `--hub-only` / `--no-hub-only` | `false` | Enable or exit Pure MCP Hub Router mode (`TASK_GATEWAY_HUB_ONLY=1`/`0`). Isolates runtime root to `<LAGK_HOME>/hub_empty_workspace` (`0700`) and exposes only MCP Hub + async `hub_*` job polling. If `--no-hub-only` is passed without `--workspace` and no saved workspace exists, launches the `/ui` Setup Wizard. |
 | `--home <path>` | `~/.local-agent-gateway` | Control-plane home directory for `gateway.env`, state DBs, and logs. |
 | `--port <int>` | `8787` | Local port (`1024..65535`; reads `TASK_GATEWAY_PORT` from `gateway.env` when omitted). |
 | `--host <ip>` | `127.0.0.1` | Bind host override (`0.0.0.0` automatically when `--ui-lan` is enabled). |

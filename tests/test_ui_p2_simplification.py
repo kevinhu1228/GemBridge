@@ -100,9 +100,9 @@ class TestUiP2SimplificationStatic(unittest.TestCase):
         self.assertIn('id="pairing-alias-input"', overview)
         self.assertIn('id="pairing-profile-select"', overview)
 
-        # CSP hygiene: zero inline onclick/onchange attributes in console.html
-        self.assertIsNone(re.search(r'\bonclick\s*=', html, flags=re.IGNORECASE))
-        self.assertIsNone(re.search(r'\bonchange\s*=', html, flags=re.IGNORECASE))
+        # CSP hygiene: zero inline onclick/onchange/style attributes in console.html
+        self.assertIsNone(re.search(r'\bon[a-z]+\s*=', html, flags=re.IGNORECASE))
+        self.assertIsNone(re.search(r'\bstyle\s*=', html, flags=re.IGNORECASE))
 
     def test_02_workspace_tab_accordions_and_folder_browse_buttons(self) -> None:
         html = (UI_ASSETS_DIR / "console.html").read_text(encoding="utf-8")
@@ -580,8 +580,8 @@ async function fireClick(el) {
   assert.strictEqual(pairOptsPanel.hidden, true);
   assert.strictEqual(btnPairOpts.getAttribute("aria-expanded"), "false");
 
-  // 6. Connect snippets contain ZERO TASK_GATEWAY_ strings
-  for (const tab of ["web", "ide", "cli"]) {
+  // 6. Connect snippets contain ZERO TASK_GATEWAY_ strings across all 5 client recipes
+  for (const tab of ["web", "ide", "cli", "codex", "opencode"]) {
     const snip = buildConnectSnippet(tab);
     assert.ok(!snip.includes("TASK_GATEWAY_"), "Raw env var in snippet: " + snip);
   }

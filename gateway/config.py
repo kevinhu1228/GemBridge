@@ -142,7 +142,10 @@ def validate_gateway_token(token: str) -> tuple[bool, str]:
 
 
 def get_workspace_root(home: Path | None = None) -> Path:
-    raw = get_setting("TASK_GATEWAY_WORKSPACE_ROOT", "", home=home) or get_setting("LSM_WORKSPACE_ROOT", "", home=home)
+    resolved_h = (home or resolve_home()).resolve(strict=False)
+    if get_hub_only(home=resolved_h):
+        return ensure_hub_empty_workspace(resolved_h)
+    raw = get_setting("TASK_GATEWAY_WORKSPACE_ROOT", "", home=resolved_h) or get_setting("LSM_WORKSPACE_ROOT", "", home=resolved_h)
     return Path(raw).expanduser().resolve() if raw else Path.cwd().resolve()
 
 
@@ -172,6 +175,7 @@ ENV_UPSERT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "TASK_GATEWAY_DISABLED_TOOLSETS",
         "TASK_GATEWAY_AUTO_COMPACT",
         "TASK_GATEWAY_MCP_READONLY_HINTS_ALL",
+        "TASK_GATEWAY_HUB_ONLY",
         "TASK_GATEWAY_AUTO_LOAD_CONTEXT",
         "TASK_GATEWAY_WEB_CONTEXT_DEDUP_TTL_SEC",
         "TASK_GATEWAY_TRUSTED_RULE_ROOTS",
@@ -647,6 +651,63 @@ def get_mcp_readonly_hints_all(env_map: dict[str, str] | None = None, *, home: P
     (`/mcp/ro`, `writes_paused`, security profile, workspace jail) remain unchanged.
     """
     return _get_bool_flag("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", env_map=env_map, home=home, default=False)
+
+
+HUB_EMPTY_WORKSPACE_DIRNAME = "hub_empty_workspace"
+
+
+def get_hub_only(env_map: dict[str, str] | None = None, *, home: Path | None = None) -> bool:
+    """Return True when pure MCP Hub router mode (TASK_GATEWAY_HUB_ONLY) is enabled."""
+    return _get_bool_flag("TASK_GATEWAY_HUB_ONLY", env_map=env_map, home=home, default=False)
+
+
+def get_hub_empty_workspace_dir(home: Path) -> Path:
+    """Return the dedicated empty sandbox directory path inside `home` (never `home` itself)."""
+    return Path(home).expanduser().resolve(strict=False) / HUB_EMPTY_WORKSPACE_DIRNAME
+
+
+def ensure_hub_empty_workspace(home: Path) -> Path:
+    """Ensure `home / 'hub_empty_workspace'` exists as a non-symlink owner-only (0700) directory."""
+    home_res = Path(home).expanduser().resolve(strict=False)
+    empty_ws = home_res / HUB_EMPTY_WORKSPACE_DIRNAME
+    if empty_ws.exists() and is_link_or_junction(empty_ws):
+        raise PermissionError(f"Refusing symlink or junction for hub_empty_workspace: {empty_ws}")
+    empty_ws.mkdir(parents=True, exist_ok=True)
+    if is_link_or_junction(empty_ws):
+        raise PermissionError(f"Refusing symlink or junction for hub_empty_workspace: {empty_ws}")
+    if os.name == "nt":
+        if not is_owner_only_dir_cached(empty_ws) and not is_owner_only_dir_cached(home_res):
+            tighten_file_acl(empty_ws, is_dir=True)
+    else:
+        try:
+            os.chmod(empty_ws, 0o700)
+        except OSError:
+            pass
+    return empty_ws.resolve(strict=False)
+
+
+def is_real_saved_workspace(raw_ws: str | Path | None, home: Path) -> bool:
+    """Return True iff `raw_ws` is a real existing directory outside `home` (and not `hub_empty_workspace`)."""
+    if raw_ws is None:
+        return False
+    s = str(raw_ws).strip()
+    if not s or any(ch in s for ch in ("\x00", "\r", "\n")):
+        return False
+    if os.name == "nt" and len(s) == 2 and s[0].isalpha() and s[1] == ":":
+        s += "\\"
+    try:
+        cand = Path(s).expanduser()
+        if cand != cand.parent and is_link_or_junction(cand):
+            return False
+        resolved = cand.resolve(strict=True)
+    except OSError:
+        return False
+    if not resolved.is_dir():
+        return False
+    home_res = Path(home).expanduser().resolve(strict=False)
+    if _paths_same_or_inside(resolved, home_res, candidate_resolved=True):
+        return False
+    return True
 
 
 AUTO_LOAD_CONTEXT_MODES: frozenset[str] = frozenset({"auto", "on", "off"})

@@ -114,12 +114,68 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         return err
     snap = ctx.runtime.snapshot()
     eff_profile = resolve_effective_profile(ctx, request)
+    eff_hub_only = bool(snap.get("hub_only", False))
     eff_ro = eff_profile == "readonly"
-    eff_shell = (eff_profile == "power") and bool(snap["allow_shell"])
-    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
-    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
-    eff_builtin_memory = bool(snap.get("builtin_memory_enabled", True))
+    eff_shell = (not eff_hub_only) and (eff_profile == "power") and bool(snap["allow_shell"])
+    eff_desktop = (not eff_hub_only) and bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+    eff_clip_read = (not eff_hub_only) and bool(snap.get("allow_clipboard_read", False)) and eff_desktop
+    eff_builtin_memory = (not eff_hub_only) and bool(snap.get("builtin_memory_enabled", True))
     eff_disabled_toolsets = tuple(snap.get("disabled_toolsets") or ())
+    if eff_hub_only:
+        hub_endpoints: dict[str, str] = {
+            "GET /health": "Minimal liveness check (unauthenticated when Authorization header is omitted; audited & throttled when present)",
+            "GET /v1/spec": "Authenticated API specification & limits (optional ?include=hub)",
+            "GET /jobs": "List recent async hub_* jobs (?limit=20)",
+            "GET /jobs/{job_id}": "Poll live async hub_* job status & output (?wait_sec=0..25)",
+        }
+        if not eff_ro:
+            hub_endpoints["POST /jobs/{job_id}/cancel"] = "Cancel a running async hub_* job"
+        hub_mcp_names = mcp_server.list_effective_tool_names(
+            allow_shell=False,
+            read_only=eff_ro,
+            allow_desktop_handoff=False,
+            builtin_memory=False,
+            hub_only=True,
+        )
+        bridged_names = [
+            t["name"]
+            for t in ctx.mcp_hub.list_exposed_tools(read_only=eff_ro)
+            if not (eff_ro and t.get("name") == "mcp_hub_call")
+        ]
+        caller_mode = (request.query_params.get("caller") or "").strip().lower()
+        hub_spec: dict[str, Any] = {
+            "ok": True,
+            "version": mcp_server.MCP_SERVER_VERSION,
+            "os": sys.platform,
+            "security_profile": eff_profile,
+            "hub_only": True,
+            "workspace_root": "",
+            "extra_roots": {},
+            "extra_mounts": [],
+            "read_only": eff_ro,
+            "writes_paused": ctx.is_writes_paused(),
+            "allow_shell": False,
+            "allow_desktop_handoff": False,
+            "desktop_handoff_enabled": False,
+            "allow_clipboard_read": False,
+            "builtin_memory_enabled": False,
+            "mcp_endpoint": "/mcp",
+            "mcp_ro_endpoint": "/mcp/ro",
+            "mcp_endpoints": ["/mcp", "/mcp/ro"],
+            "oauth_metadata": "/.well-known/oauth-protected-resource",
+            "oauth_ro_metadata": "/.well-known/oauth-protected-resource/mcp/ro",
+            "mcp_tools": hub_mcp_names + bridged_names,
+            "allowed_tools": [],
+        }
+        if caller_mode != "mcp":
+            hub_spec["endpoints"] = hub_endpoints
+        include_raw = (request.query_params.get("include") or "").strip()
+        if "hub" in {s.strip().lower() for s in include_raw.split(",") if s.strip()}:
+            try:
+                hub_spec["hub"] = await asyncio.wait_for(asyncio.to_thread(_spec_collect_hub, ctx), timeout=2.5)
+            except Exception as exc:
+                hub_spec["hub"] = {"ok": False, "error": ctx.redact(str(exc))}
+        return JSONResponse(hub_spec)
     has_rg = False if ctx.search_engine_pref == "python" else bool(await asyncio.to_thread(_call_find_rg_exec, ctx))
     active_search_engine = "rg" if has_rg else "python"
     endpoints: dict[str, str] = {

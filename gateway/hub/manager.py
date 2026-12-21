@@ -2274,7 +2274,7 @@ class McpHub:
             tools.append(
                 {
                     "name": "mcp_hub_search",
-                    "description": "Search catalog MCP tools by keyword/server. Auto-inlines inputSchema when <=6 matches.",
+                    "description": "Search catalog MCP tools by keyword/server (auto-inlines schema when <=6).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -2283,7 +2283,7 @@ class McpHub:
                             "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
                             "include_schema": {
                                 "type": "boolean",
-                                "description": "Omit=auto (<=6 matches).",
+                                "description": "Omit=auto (<=6).",
                             },
                         },
                         "additionalProperties": False,
@@ -2299,16 +2299,17 @@ class McpHub:
             tools.append(
                 {
                     "name": "mcp_hub_call_ro",
-                    "description": "Call a read-only catalog MCP tool (rejects write tools with 403).",
+                    "description": "Call 1 or sequential calls[] ({server?,tool,arguments?}) on read-only catalog MCP.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "server": {"type": "string"},
                             "tool": {"type": "string"},
                             "arguments": {"type": "object", "default": {}},
+                            "calls": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object"}},
+                            "stop_on_error": {"type": "boolean", "default": True},
                             "wait_sec": {"type": "number", "minimum": 0, "maximum": 45},
                         },
-                        "required": ["server", "tool"],
                         "additionalProperties": False,
                     },
                     "annotations": {
@@ -2321,16 +2322,17 @@ class McpHub:
             tools.append(
                 {
                     "name": "mcp_hub_call",
-                    "description": "Call a catalog MCP tool (use mcp_hub_call_ro for reads; wait_sec=0 async).",
+                    "description": "Call 1 or sequential calls[] ({server?,tool,arguments?}) on catalog MCP (wait_sec=0 async).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "server": {"type": "string"},
                             "tool": {"type": "string"},
                             "arguments": {"type": "object", "default": {}},
+                            "calls": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object"}},
+                            "stop_on_error": {"type": "boolean", "default": True},
                             "wait_sec": {"type": "number", "minimum": 0, "maximum": 45},
                         },
-                        "required": ["server", "tool"],
                         "additionalProperties": False,
                     },
                     "annotations": (
@@ -2551,6 +2553,34 @@ class McpHub:
                 )
                 if not has_cat or not isinstance(arguments, dict):
                     return False
+                if "calls" in arguments and arguments.get("calls") is not None:
+                    if str(arguments.get("tool") or "").strip():
+                        return False
+                    raw_calls = arguments.get("calls")
+                    if not isinstance(raw_calls, list) or not (1 <= len(raw_calls) <= 8):
+                        return False
+                    default_srv = str(arguments.get("server") or "").strip()
+                    for step in raw_calls:
+                        if not isinstance(step, dict):
+                            return False
+                        step_srv = str(step.get("server") or default_srv).strip()
+                        step_tool = str(step.get("tool") or "").strip()
+                        if not step_srv or not step_tool:
+                            return False
+                        step_cfg = self._servers.get(step_srv)
+                        if not isinstance(step_cfg, dict) or not step_cfg.get("enabled", False):
+                            return False
+                        step_tdef = next(
+                            (
+                                t
+                                for t in step_cfg.get("cached_tools", [])
+                                if isinstance(t, dict) and str(t.get("name")) == step_tool
+                            ),
+                            None,
+                        )
+                        if step_tdef is None or not _is_bridged_tool_readonly(step_cfg, step_tdef):
+                            return False
+                    return True
                 srv_name = str(arguments.get("server") or "").strip()
                 raw_tool = str(arguments.get("tool") or "").strip()
                 if not srv_name or not raw_tool:
@@ -2597,6 +2627,204 @@ class McpHub:
         if name in ("mcp_hub_call", "mcp_hub_call_ro"):
             if not self._has_enabled_catalog_server():
                 return False, None
+            wait_opt: float | None = None
+            if "wait_sec" in args and args["wait_sec"] is not None:
+                try:
+                    w_val = float(args["wait_sec"])
+                    if isinstance(args["wait_sec"], bool) or w_val != w_val or w_val < 0.0:
+                        raise ValueError()
+                    wait_opt = min(45.0, w_val)
+                except (TypeError, ValueError):
+                    return True, self._make_error_result(400, "'wait_sec' must be a number in 0..45")
+            is_ro_meta = name == "mcp_hub_call_ro"
+            if "calls" in args and args.get("calls") is not None:
+                if str(args.get("tool") or "").strip():
+                    return True, self._make_error_result(
+                        400, f"{name}: pass either 'tool' (single call) or 'calls' (sequential batch), not both"
+                    )
+                raw_calls = args.get("calls")
+                if not isinstance(raw_calls, list) or not (1 <= len(raw_calls) <= 8):
+                    return True, self._make_error_result(
+                        400, f"{name} 'calls' must be a non-empty list of 1..8 sequential call objects"
+                    )
+                if len(raw_calls) > 1 and wait_opt == 0.0:
+                    return True, self._make_error_result(
+                        400, f"{name} 'wait_sec=0' async fire-and-forget is not supported with multi-step 'calls'"
+                    )
+                raw_stop = args.get("stop_on_error", True)
+                if not isinstance(raw_stop, bool):
+                    return True, self._make_error_result(400, "'stop_on_error' must be a boolean")
+                stop_on_error = raw_stop
+                default_srv = str(args.get("server") or "").strip()
+                eff_ro_batch = True if is_ro_meta else read_only
+
+                plan: list[tuple[str, str, dict[str, Any]]] = []
+                with self._config_lock:
+                    for idx, step in enumerate(raw_calls):
+                        if not isinstance(step, dict):
+                            return True, self._make_error_result(400, f"{name} calls[{idx}] must be an object")
+                        step_srv = str(step.get("server") or default_srv).strip()
+                        step_tool = str(step.get("tool") or "").strip()
+                        step_args = step.get("arguments")
+                        if step_args is None:
+                            step_args = {}
+                        if not step_srv or not step_tool or not isinstance(step_args, dict):
+                            return True, self._make_error_result(
+                                400,
+                                f"{name} calls[{idx}] requires non-empty 'server' (or top-level default 'server'), 'tool', and object 'arguments'",
+                            )
+                        srv_cfg = self._servers.get(step_srv)
+                        if srv_cfg is None:
+                            return True, self._make_error_result(
+                                404, f"Unknown MCP server: {step_srv}", server=step_srv, tool=step_tool
+                            )
+                        if not srv_cfg.get("enabled", False):
+                            return True, self._make_error_result(
+                                403, f"MCP server '{step_srv}' is disabled", server=step_srv, tool=step_tool
+                            )
+                        if eff_ro_batch or writes_paused:
+                            tool_def = next(
+                                (
+                                    t
+                                    for t in srv_cfg.get("cached_tools", [])
+                                    if isinstance(t, dict) and str(t.get("name")) == step_tool
+                                ),
+                                None,
+                            )
+                            if not _is_bridged_tool_readonly(srv_cfg, tool_def):
+                                if is_ro_meta and not read_only:
+                                    return True, self._make_error_result(
+                                        403,
+                                        f"mcp_hub_call_ro only permits confirmed read-only tools; '{step_srv}/{step_tool}' at calls[{idx}] is blocked (use mcp_hub_call for mutating tools)",
+                                        server=step_srv,
+                                        tool=step_tool,
+                                    )
+                                if eff_ro_batch:
+                                    return True, self._make_error_result(
+                                        403,
+                                        f"Gateway is in read-only mode; bridged tool '{step_srv}/{step_tool}' at calls[{idx}] is blocked",
+                                        server=step_srv,
+                                        tool=step_tool,
+                                    )
+                                return True, self._make_error_result(
+                                    423,
+                                    f"Writes are currently paused from the local console; bridged tool '{step_srv}/{step_tool}' at calls[{idx}] is blocked",
+                                    server=step_srv,
+                                    tool=step_tool,
+                                )
+                        plan.append((step_srv, step_tool, step_args))
+
+                max_batch_budget = 45.0
+                if wait_opt is not None:
+                    total_budget = max(0.0, min(max_batch_budget, wait_opt))
+                else:
+                    total_budget = max(0.05, min(max_batch_budget, self.sync_grace_sec * len(plan)))
+                batch_deadline = time.monotonic() + total_budget
+
+                step_results: list[dict[str, Any]] = []
+                media_blocks: list[dict[str, Any]] = []
+                succeeded_cnt = 0
+                failed_cnt = 0
+                stopped_early = False
+                failed_index: int | None = None
+                promoted_job_id: str | None = None
+                promoted_index: int | None = None
+                promoted_hint: str = ""
+
+                for idx, (step_srv, step_tool, step_args) in enumerate(plan):
+                    rem = max(0.0, batch_deadline - time.monotonic())
+                    step_wait = rem if wait_opt is not None else min(self.sync_grace_sec, rem)
+                    sres = await self.call_tool(
+                        step_tool,
+                        step_args,
+                        read_only=eff_ro_batch,
+                        writes_paused=writes_paused,
+                        server_name=step_srv,
+                        wait_sec=step_wait,
+                        _ro_meta_call=(is_ro_meta and not read_only),
+                    )
+                    step_sc = sres.get("structuredContent")
+                    is_promoted = isinstance(step_sc, dict) and bool(step_sc.get("promoted_to_async"))
+                    step_err = bool(sres.get("isError", False))
+                    if step_err:
+                        failed_cnt += 1
+                        if failed_index is None:
+                            failed_index = idx
+                    elif not is_promoted:
+                        succeeded_cnt += 1
+
+                    texts: list[str] = []
+                    for blk in sres.get("content") or []:
+                        if not isinstance(blk, dict):
+                            continue
+                        if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                            texts.append(blk["text"])
+                        elif blk.get("type") != "text":
+                            media_blocks.append(blk)
+                    joined_txt = "\n".join(texts)
+                    parsed_val: Any = joined_txt
+                    if len(texts) == 1:
+                        try:
+                            parsed_val = json.loads(texts[0])
+                        except Exception:
+                            parsed_val = texts[0]
+
+                    entry_out: dict[str, Any] = {
+                        "index": idx,
+                        "server": step_srv,
+                        "tool": step_tool,
+                        "ok": not step_err,
+                        "output": parsed_val,
+                    }
+                    if is_promoted and isinstance(step_sc, dict):
+                        entry_out["promoted_to_async"] = True
+                        if step_sc.get("job_id"):
+                            entry_out["job_id"] = str(step_sc["job_id"])
+                    if "structuredContent" in sres:
+                        entry_out["structuredContent"] = sres["structuredContent"]
+                    step_results.append(entry_out)
+
+                    if is_promoted and isinstance(step_sc, dict):
+                        promoted_job_id = str(step_sc.get("job_id") or "")
+                        promoted_index = idx
+                        promoted_hint = str(step_sc.get("hint") or "")
+                        stopped_early = idx < (len(plan) - 1)
+                        break
+
+                    if step_err and stop_on_error:
+                        stopped_early = idx < (len(plan) - 1)
+                        break
+
+                batch_summary: dict[str, Any] = {
+                    "ok": failed_cnt == 0,
+                    "count": len(plan),
+                    "executed": len(step_results),
+                    "succeeded": succeeded_cnt,
+                    "stopped_early": stopped_early,
+                    "results": step_results,
+                }
+                if promoted_job_id is not None:
+                    batch_summary["promoted_to_async"] = True
+                    batch_summary["promoted_index"] = promoted_index
+                    batch_summary["job_id"] = promoted_job_id
+                    if promoted_hint:
+                        batch_summary["hint"] = promoted_hint
+                if failed_index is not None:
+                    batch_summary["failed_index"] = failed_index
+                out_batch: dict[str, Any] = {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(batch_summary, ensure_ascii=False, separators=(",", ":")),
+                        },
+                        *media_blocks,
+                    ],
+                    "isError": failed_cnt > 0,
+                }
+                if include_structured_content:
+                    out_batch["structuredContent"] = batch_summary
+                return True, out_batch
+
             srv = str(args.get("server") or "").strip()
             tool = str(args.get("tool") or "").strip()
             targs = args.get("arguments")
@@ -2605,18 +2833,8 @@ class McpHub:
             if not srv or not tool or not isinstance(targs, dict):
                 return True, self._make_error_result(
                     400,
-                    f"{name} requires non-empty string 'server', 'tool', and object 'arguments'",
+                    f"{name} requires non-empty string 'server', 'tool', and object 'arguments' (or sequential 'calls')",
                 )
-            wait_opt: float | None = None
-            if "wait_sec" in args and args["wait_sec"] is not None:
-                try:
-                    w_val = float(args["wait_sec"])
-                    if w_val != w_val or w_val < 0.0:
-                        raise ValueError()
-                    wait_opt = min(45.0, w_val)
-                except (TypeError, ValueError):
-                    return True, self._make_error_result(400, "'wait_sec' must be a number in 0..45")
-            is_ro_meta = name == "mcp_hub_call_ro"
             res = await self.call_tool(
                 tool,
                 targs,
@@ -3728,7 +3946,7 @@ class McpHub:
                     "type": "text",
                     "text": (
                         f"[GemBridge Hub] Returned {len(media_items)} non-text media block(s): {summary}. "
-                        "If your MCP client strips image/audio blocks (e.g. Gemini Web), do not guess the content—"
+                        "If your MCP client strips image/audio blocks (e.g. Gemini Web), do not guess the content - "
                         "ask the user to paste it in chat or route through a vision-bridge MCP."
                     ),
                 },

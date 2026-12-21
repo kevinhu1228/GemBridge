@@ -536,33 +536,44 @@ def cmd_clean(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Git Worktree helper for parallel multi-agent workflows")
+    parser = argparse.ArgumentParser(
+        description="Git Worktree helper for parallel multi-agent workflows",
+        allow_abbrev=False,
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_create = sub.add_parser("create", help="Create isolated worktree")
+    p_create = sub.add_parser("create", help="Create isolated worktree", allow_abbrev=False)
     p_create.add_argument("repo", help="Repo folder name under workspace or absolute path")
     p_create.add_argument("task", help="Short task slug (creates branch wt/<sanitized>)")
     p_create.add_argument("base", nargs="?", default=None, help="Optional base branch (defaults to HEAD)")
     p_create.add_argument("--session", default="", help="Optional session_id to bind via session_sync.py")
     p_create.set_defaults(func=cmd_create)
 
-    p_list = sub.add_parser("list", help="List all worktrees and dirty status")
+    p_list = sub.add_parser("list", help="List all worktrees and dirty status", allow_abbrev=False)
     p_list.add_argument("repo")
     p_list.set_defaults(func=cmd_list)
 
-    p_diff = sub.add_parser("diff", help="Show diff stat between main branch and worktree branch")
+    p_diff = sub.add_parser(
+        "diff",
+        help="Show diff stat between main branch and worktree branch",
+        allow_abbrev=False,
+    )
     p_diff.add_argument("repo")
     p_diff.add_argument("task")
     p_diff.set_defaults(func=cmd_diff)
 
-    p_merge = sub.add_parser("merge", help="Merge committed worktree branch into current main branch")
+    p_merge = sub.add_parser(
+        "merge",
+        help="Merge committed worktree branch into current main branch",
+        allow_abbrev=False,
+    )
     p_merge.add_argument("repo")
     p_merge.add_argument("task")
     p_merge.add_argument("--abort-on-conflict", action="store_true", help="Abort merge automatically on conflict")
     p_merge.add_argument("--session", default="", help="Optional session_id to update after merge")
     p_merge.set_defaults(func=cmd_merge)
 
-    p_clean = sub.add_parser("clean", help="Remove worktree and delete branch")
+    p_clean = sub.add_parser("clean", help="Remove worktree and delete branch", allow_abbrev=False)
     p_clean.add_argument("repo")
     p_clean.add_argument("task")
     p_clean.add_argument("--force", action="store_true", help="Force remove dirty worktree / unmerged branch")

@@ -1,6 +1,13 @@
 # Contributing to GemBridge
 
-Thanks for contributing to GemBridge. This guide summarizes the modular codebase layout, architectural boundaries, and verification commands so human contributors and coding agents can make changes without merge conflicts or regressions.
+Thanks for contributing to GemBridge. This guide summarizes our design principles, modular codebase layout, architectural boundaries, and verification commands so human contributors and coding agents can collaborate cleanly without regressions.
+
+## Design Principles & PR Guidelines
+
+- **First-Principles UX (Zero Extra Human Knobs)**: Complexity should be absorbed by the gateway and the AI side rather than pushed onto users as new required CLI flags, manual config edits, or multi-step setup chores. Keep the default onboarding flow (`uvx gembridge up` -> loopback `/ui` -> 2-minute pairing code -> `@Gembridge`) effortless, progressive, and reversible in `/ui`.
+- **Align Early on Core Changes (`> 150` LOC)**: Bug fixes, test improvements, locale refinements, and focused docs updates are welcome directly as PRs. Before writing a core `gateway/` feature or refactor exceeding ~150 lines of code, please open a brief GitHub issue outlining the user problem, security boundary impact, and why it belongs in core so we can align on design before you invest heavy implementation effort.
+- **2 Runtime Dependencies & 6-Locale Parity**: Preserve strictly **2 core runtime dependencies** (`starlette`, `uvicorn`) on Python 3.11+ (optional integrations belong under `[project.optional-dependencies]`). Any `/ui` or OAuth user-facing string change must update all **6 built-in locales** (`en`, `zh`, `zh-TW`, `ja`, `es`, `ko`) with identical keys/placeholders and **zero em-dashes (`\u2014`)**.
+- **Self-Contained Examples & Tests**: Keep all documentation snippets, presets, and tests self-contained using loopback addresses or neutral RFC 2606 placeholders (`https://YOUR-HOST/mcp`, `https://mcp.example.com/mcp`). Do not add live calls, links, or promotional presets pointing to third-party commercial endpoints.
 
 ## Module Map
 
@@ -19,17 +26,17 @@ Edit canonical submodules rather than backward-compatible facades:
 | `gateway/mcp/dispatch.py` | JSON-RPC 2.0 dispatch, `call_mcp_tool`, internal routing, and metrics |
 | `gateway/mcp/transport.py` | `MCPNotificationHub`, SSE streams, Streamable HTTP (`POST`/`GET`/`DELETE`/`OPTIONS`), OAuth challenge helpers |
 | `gateway/mcp/__init__.py` | Per-app `MCPServerRuntime` container and `build_mcp_and_oauth_routes(...)` |
-| `gateway/hub/` | Modular MCP Hub (`manager.py`, `stdio_transport.py`, `http_transport.py`, `transport.py`, `oauth_client.py`, `net_guard.py`, `jobs.py`) supporting local `stdio` and remote Streamable HTTP MCP servers, OAuth 2.1 PKCE, DNS-pinned SSRF checks, SWR cache refresh, and multi-device federation |
-| `gateway/rest_routes.py`, `gateway/mcp_server.py`, `gateway/mcp_hub.py` | **Thin compatibility facades only** — do not add new handler logic or new symbols here |
+| `gateway/hub/` | Modular MCP Hub (`manager.py`, `stdio_transport.py`, `http_transport.py`, `transport.py`, `oauth_client.py`, `net_guard.py`, `jobs.py`) supporting local `stdio` and remote Streamable HTTP MCP servers, 1-RTT sequential batching, OAuth 2.1 PKCE, DNS-pinned multi-IP SSRF checks, SWR cache refresh, and multi-device federation |
+| `gateway/rest_routes.py`, `gateway/mcp_server.py`, `gateway/mcp_hub.py` | **Thin compatibility facades only**: do not add new handler logic or new symbols here |
 | `gateway/task_gateway.py` | ASGI `create_app(...)`, runtime config, and server startup |
-| `gateway/security.py`, `exec_policy.py`, `file_ops.py` | Auth, path/secret guards, allowlisted command policy, atomic file ops, and checkpoints |
+| `gateway/security.py`, `exec_policy.py`, `file_ops.py` | Auth, PathJail/Hub-Only/secret guards, positive allowlisted command policy, atomic file ops, and checkpoints |
 | `gateway/project_identity.py` | Stateless project-root/scope resolution and metadata-only `entry_docs` discovery |
 | `gateway/oauth_server.py`, `gateway/oauth_i18n.py`, `gateway/local_ui.py` | OAuth 2.1 PKCE/DCR, localized OAuth consent/callback pages, and loopback/opt-in LAN `/ui` console (`gateway/ui_assets/`, `gateway/ui_assets/locales/*.json`) |
 | `gateway/collab_store.py`, `memory_store.py`, `jobs_store.py` | SQLite WAL collaboration board, external memory, and async job persistence |
 
 ## Architectural Boundaries (CI-Enforced)
 
-`tests/test_modularization_smoke.py` enforces these import boundaries automatically on every CI run:
+`tests/test_modularization_smoke.py` enforces these import boundaries and route invariants automatically on every CI run:
 
 1. **One-way MCP boundary**: `gateway/mcp/*` must never import `gateway.context`, `gateway.routes`, or `gateway.rest_routes`.
 2. **Strict MCP internal layering**: `schemas.py` -> `instructions.py` -> `dispatch.py` -> `transport.py` -> `__init__.py` (no upward imports).
@@ -43,6 +50,7 @@ Edit canonical submodules rather than backward-compatible facades:
 - **Neutral framing**: Describe coordination features neutrally as multi-client / multi-agent workflows. Never bundle browser-automation scripts targeting third-party web UIs.
 - **Secret hygiene**: Never put literal token/webhook patterns (such as `ghp_` or real webhook URLs) in test files; construct synthetic test strings dynamically at runtime.
 - **Cross-OS CI safety**: Unit tests calling `exec_policy._build_rg_argv` directly must mock `gateway.exec_policy._resolve_rg_exec` because Linux unit-test runners do not install `rg`.
+- **PyPI single-page README parity**: Keep `README.md` and `README_zh.md` at exact 1:1 line parity, using 100% absolute `https://` links/images (`twine check --strict`), zero raw `TASK_GATEWAY_*` names in Lines 1..55, and zero em-dashes (`\u2014`) or en-dashes (`\u2013`).
 
 ## Adding or Improving a UI Language
 
@@ -58,7 +66,7 @@ python -m unittest tests.test_i18n_and_packaging
 
 ## Local Verification
 
-Run all applicable checks before opening a PR:
+Run all applicable checks before opening a PR (see [`docs/SECURITY-AND-LIMITS.md`](docs/SECURITY-AND-LIMITS.md) for enforced runtime contracts):
 
 ```bash
 # 1. Frontend JS syntax (when touching gateway/ui_assets/)

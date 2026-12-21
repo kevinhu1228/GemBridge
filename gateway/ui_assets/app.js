@@ -415,6 +415,7 @@ function applyStaticLabels() {
   setText("ob-s2-title", L.obS2Title);
   setText("ob-s2-desc", L.obS2Desc);
   setText("ob-submit-btn", L.obSubmit);
+  setText("ob-hub-only-btn", L.obHubOnlyBtn);
 
   // Overview
   setText("ov-title", L.ovTitle);
@@ -455,6 +456,11 @@ function applyStaticLabels() {
   renderPairingState();
   setText("guide-summary", L.guideSummary);
   document.getElementById("guide-steps").innerHTML = L.guideSteps.map(s => "<li>" + esc(s) + "</li>").join("");
+  setText("conn-tab-web", L.connTabWeb);
+  setText("conn-tab-ide", L.connTabIde);
+  setText("conn-tab-cli", L.connTabCli);
+  setText("conn-tab-codex", L.connTabCodex);
+  setText("conn-tab-opencode", L.connTabOpencode);
   setText("btn-copy-snippet", L.connectCopyBtn);
   setText("job-log-title", L.jobLogTitle);
   setText("job-log-copy", L.jobLogCopy);
@@ -480,6 +486,7 @@ function applyStaticLabels() {
   setText("ws-primary-title", L.wsPrimaryTitle);
   setText("ws-primary-desc", L.wsPrimaryDesc);
   setText("ws-browse-btn", L.browse);
+  setText("ws-hub-only-title", L.wsHubOnlyTitle);
   setText("ws-mounts-title", L.wsMountsTitle);
   setText("ws-mounts-desc", L.wsMountsDesc);
   setText("ws-add-mount-btn", L.wsAddMount);
@@ -710,7 +717,7 @@ function applyStaticLabels() {
   if (collabBodyEl) collabBodyEl.placeholder = L.collabFormBodyPh;
   setText("collab-post-submit", L.collabFormSubmit);
   setText("collab-fkind-all", L.collabKindAll);
-  ["directive", "handoff", "finding", "question"].forEach(k => {
+  ["directive", "handoff", "finding", "question", "blocked", "done"].forEach(k => {
     const cLbl = (L.collabKinds && L.collabKinds[k]) || k;
     setText("collab-opt-" + k, cLbl + " (" + k + ")");
     setText("collab-fkind-" + k, cLbl);
@@ -784,17 +791,26 @@ function applyStaticLabels() {
     heroRoPill.title = L.ovRoHintsTitle;
   }
 
+  const heroHubPill = document.getElementById("hero-hub-only-pill");
+  if (heroHubPill && L.heroHubOnlyPill) {
+    heroHubPill.textContent = L.heroHubOnlyPill;
+  }
+
   // Keep pre-render / offline pills and headings localized before first overview snapshot arrives
   if (!latestData) {
     setText("hero-heading", L.heroReady);
     setText("hero-pill-text", L.stateOnline);
     setText("hero-tools-pill", "0 " + L.toolsUnit);
+    if (heroHubPill) heroHubPill.hidden = true;
     if (heroRoPill && L.ovRoHintsOff) {
       heroRoPill.textContent = L.ovRoHintsOff;
       heroRoPill.hidden = true;
     }
     setText("pause-sub", L.pauseSub);
     setText("oauth-count-pill", "0 " + L.activeTokUnit);
+    setText("ws-hub-only-badge", L.wsHubOnlyBadgeOff);
+    setText("ws-hub-only-desc", L.wsHubOnlyDescOff);
+    setText("ws-hub-only-btn", L.wsHubOnlyEnterBtn);
     setText("ws-desktop-badge", L.wsDesktopBadgeOff);
     setText("ws-ro-hints-badge", L.wsRoHintsOff);
     setText("ws-ui-access-badge", uiAccessMode === "lan" ? L.wsUiAccessLan : L.wsUiAccessLocal);
@@ -1125,7 +1141,6 @@ function renderPairingState() {
     if (aliasTagEl) aliasTagEl.hidden = true;
     if (profileTagEl) {
       profileTagEl.hidden = true;
-      profileTagEl.style.display = "none";
     }
     genBtn.textContent = L.pairGenBtn;
     return;
@@ -1142,7 +1157,6 @@ function renderPairingState() {
   if (profileTagEl) {
     const showProf = !!pairingState.maxProfile && pairingState.maxProfile !== "inherit";
     profileTagEl.hidden = !showProf;
-    profileTagEl.style.display = showProf ? "" : "none";
     profileTagEl.textContent = showProf ? grantProfileLabel(pairingState.maxProfile) : "";
   }
 
@@ -1308,6 +1322,7 @@ function humanizeAuditEvent(a) {
   if (p === "/_local/api/auth/login") return A.authLogin || "LAN console sign-in";
   if (p === "/_local/api/auth/logout") return A.authLogout || "Console sign-out";
   if (p === "/_local/api/pause") return det.writes_paused ? (A.pauseOn || "Enabled emergency write pause") : (A.pauseOff || "Resumed workspace writes");
+  if (p === "/_local/api/onboarding") return A.onboarding || A.configUpdate || "Completed initial gateway setup";
   if (p === "/_local/api/config") return A.configUpdate || "Updated live gateway config";
   if (p === "/_local/api/runtime-url") return A.runtimeUrl || "Synced runtime tunnel URL";
   if (p === "/_local/api/token") return A.tokenCopy || "Copied access token locally";
@@ -1366,7 +1381,13 @@ function renderOverview(d) {
             ? L.heroLocalOnly
             : L.heroReady;
   setText("hero-heading", heroHeadingText);
+  const isHubOnly = !!d.hub_only;
   setText("hero-tools-pill", String(d.mcp_tools_count ?? 0) + " " + L.toolsUnit);
+  const heroHubPill = document.getElementById("hero-hub-only-pill");
+  if (heroHubPill) {
+    heroHubPill.hidden = !isHubOnly;
+    heroHubPill.textContent = L.heroHubOnlyPill;
+  }
   const heroRoPill = document.getElementById("hero-ro-hints-pill");
   if (heroRoPill) {
     const roHintsOn = !!d.mcp_readonly_hints_all;
@@ -1430,11 +1451,16 @@ function renderOverview(d) {
   }
 
   // Glance Tiles
-  const wsRaw = String(d.workspace_root || "-");
+  const wsRaw = isHubOnly ? L.hubOnlyWsVal : String(d.workspace_root || "-");
   const wsTrimmed = wsRaw.replace(/[\\/]+$/, "");
-  const wsBase = (!wsTrimmed || /^[A-Za-z]:$/.test(wsTrimmed))
-    ? wsRaw
-    : (wsTrimmed.split(/[\\/]/).pop() || wsRaw);
+  const wsBase = isHubOnly
+    ? L.hubOnlyWsVal
+    : ((!wsTrimmed || /^[A-Za-z]:$/.test(wsTrimmed))
+      ? wsRaw
+      : (wsTrimmed.split(/[\\/]/).pop() || wsRaw));
+  const wsActLabel = isHubOnly ? L.hubOnlyAttachBtn : L.browse;
+  const wsActAria = isHubOnly ? (L.hubOnlyAttachAria || L.hubOnlyAttachBtn) : (L.glanceWsChangeAria || L.browse);
+  const wsActCls = isHubOnly ? "btn btn-primary btn-xs glance-act-btn" : "btn btn-xs glance-act-btn";
   const cps = Array.isArray(d.checkpoints) ? d.checkpoints : [];
   const hub = normalizeHub(d);
   const enabledHub = hub.servers.filter(s => s.enabled !== false).length;
@@ -1448,7 +1474,7 @@ function renderOverview(d) {
     { id: "btn-ov-glance-hub", view: "hub", k: L.glanceHub, v: t("glanceHubVal", { en: enabledHub, tot: hub.servers.length }) },
     { id: "btn-ov-glance-rt", view: "runtime", k: L.glanceRt, v: t("glanceRtVal", { pr: runningProcs, jb: activeJobs }) }
   ];
-  const gSig = currentLang + "|" + wsRaw + "|" + wsBase + "|" + JSON.stringify(glanceData);
+  const gSig = currentLang + "|" + String(isHubOnly) + "|" + wsRaw + "|" + wsBase + "|" + JSON.stringify(glanceData);
   if (gSig !== lastSig.glance) {
     lastSig.glance = gSig;
     const wsTileHtml =
@@ -1457,7 +1483,7 @@ function renderOverview(d) {
           '<div class="glance-k">' + esc(L.glanceWs) + '</div>' +
           '<div class="glance-v">' + esc(wsBase) + '</div>' +
         '</button>' +
-        '<button type="button" class="btn btn-xs glance-act-btn" id="btn-ov-change-ws" data-action="open-folder" data-target="workspace" aria-label="' + esc(L.glanceWsChangeAria || L.browse) + '">' + esc(L.browse) + '</button>' +
+        '<button type="button" class="' + wsActCls + '" id="btn-ov-change-ws" data-action="open-folder" data-target="workspace" aria-label="' + esc(wsActAria) + '">' + esc(wsActLabel) + '</button>' +
       '</div>';
     document.getElementById("ov-glance").innerHTML = wsTileHtml + glanceData.map(g =>
       '<button type="button" class="glance-tile" id="' + esc(g.id) + '" data-action="jump-view" data-view="' + esc(g.view) + '">' +
@@ -1576,14 +1602,53 @@ function renderOverview(d) {
 
 function renderWorkspace(d) {
   const L = tr();
-  setText("ws-root-val", d.workspace_root || "-");
-  setText("ws-engine-pill", (d.search_engine || "auto"));
+  const isHubOnly = !!d.hub_only;
+  const hasSavedWs = !!d.has_saved_workspace;
+  setText("ws-root-val", isHubOnly ? L.hubOnlyWsVal : (d.workspace_root || "-"));
+  const engPill = document.getElementById("ws-engine-pill");
+  if (engPill) {
+    engPill.hidden = isHubOnly;
+    engPill.textContent = (d.search_engine || "auto");
+  }
+  const wsBrowseBtn = document.getElementById("ws-browse-btn");
+  if (wsBrowseBtn) {
+    wsBrowseBtn.textContent = isHubOnly ? L.hubOnlyAttachBtn : L.browse;
+  }
+
+  const hubOnlyBadge = document.getElementById("ws-hub-only-badge");
+  if (hubOnlyBadge) {
+    hubOnlyBadge.className = isHubOnly ? "pill info" : "pill";
+    hubOnlyBadge.textContent = isHubOnly ? L.wsHubOnlyBadgeOn : L.wsHubOnlyBadgeOff;
+  }
+  setText("ws-hub-only-desc", isHubOnly ? L.wsHubOnlyDescOn : L.wsHubOnlyDescOff);
+  const hubOnlyBtn = document.getElementById("ws-hub-only-btn");
+  if (hubOnlyBtn) {
+    if (!isHubOnly) {
+      hubOnlyBtn.className = "btn btn-sm";
+      hubOnlyBtn.textContent = L.wsHubOnlyEnterBtn;
+    } else if (hasSavedWs) {
+      hubOnlyBtn.className = "btn btn-primary btn-sm";
+      hubOnlyBtn.textContent = L.wsHubOnlyRestoreBtn;
+    } else {
+      hubOnlyBtn.className = "btn btn-primary btn-sm";
+      hubOnlyBtn.textContent = L.hubOnlyAttachBtn;
+    }
+  }
 
   const broadOn = !!d.allow_broad_roots;
+  const broadRow = document.getElementById("ws-broad-row");
+  if (broadRow) broadRow.classList.toggle("is-muted-row", isHubOnly);
   const broadSw = document.getElementById("ws-broad-switch");
-  if (broadSw) broadSw.setAttribute("aria-checked", String(broadOn));
+  if (broadSw) {
+    broadSw.setAttribute("aria-checked", String(broadOn));
+    broadSw.disabled = isHubOnly;
+  }
   const broadBar = document.getElementById("ws-broad-bar");
-  if (broadBar) broadBar.hidden = !broadOn;
+  if (broadBar) broadBar.hidden = isHubOnly || !broadOn;
+  const mountsGroup = document.getElementById("ws-mounts-group");
+  if (mountsGroup) mountsGroup.classList.toggle("is-muted-group", isHubOnly);
+  const addMountBtn = document.getElementById("ws-add-mount-btn");
+  if (addMountBtn) addMountBtn.disabled = isHubOnly;
 
   // Opt-In Desktop Handoff & Clipboard Read
   const isRO = !!d.read_only || effectiveProfile(d) === "readonly";
@@ -1673,11 +1738,11 @@ function renderWorkspace(d) {
   }
   const trustCurBtn = document.getElementById("ws-trust-current-btn");
   if (trustCurBtn) {
-    trustCurBtn.hidden = wsCtxTrusted || wsIsBroad || !d.workspace_root;
+    trustCurBtn.hidden = isHubOnly || wsCtxTrusted || wsIsBroad || !d.workspace_root;
   }
   const trustRowEl = document.getElementById("ws-trust-row");
   const trustAutoKey = String(d.workspace_root || "") + "|untrusted|" + autoCtxMode;
-  if (autoCtxMode !== "off" && !wsCtxTrusted) {
+  if (!isHubOnly && autoCtxMode !== "off" && !wsCtxTrusted) {
     if (trustRowEl && lastAutoExpandedTrustKey !== trustAutoKey) {
       openEnclosingDetails(trustRowEl);
       lastAutoExpandedTrustKey = trustAutoKey;
@@ -1721,7 +1786,7 @@ function renderWorkspace(d) {
   }
   const accCtxSt = document.getElementById("ws-acc-context-status");
   if (accCtxSt) {
-    if (autoCtxMode !== "off" && !wsCtxTrusted) {
+    if (!isHubOnly && autoCtxMode !== "off" && !wsCtxTrusted) {
       accCtxSt.hidden = false;
       accCtxSt.className = "pill warn";
       accCtxSt.textContent = L.wsTrustReqBadge;
@@ -1895,10 +1960,8 @@ function renderWorkspace(d) {
         saveTok: fmtTok(Math.max(0, hubTok - 200))
       });
       hubTip.hidden = false;
-      hubTip.style.display = "flex";
     } else {
       hubTip.hidden = true;
-      hubTip.style.display = "none";
     }
   }
   const liteList = Array.isArray(tb.lite_disabled_toolsets)
@@ -2398,7 +2461,7 @@ function renderAuditOnly() {
   const mutPaths = [
     "/v1/files/patch", "/v1/files/write", "/v1/files/move", "/v1/files/delete",
     "/v1/shell", "/v1/exec", "/v1/procs", "/v1/desktop/handoff", "/jobs", "/v1/retro/write",
-    "/_local/api/pause", "/_local/api/config", "/_local/api/runtime-url",
+    "/_local/api/pause", "/_local/api/onboarding", "/_local/api/config", "/_local/api/runtime-url",
     "/_local/api/oauth/revoke", "/_local/api/oauth/pairing-code", "/_local/api/oauth/grants",
     "/_local/api/memory", "/_local/api/collab",
     "/_local/api/checkpoints", "/_local/api/hub", "/_local/api/procs"
@@ -2485,6 +2548,13 @@ function renderChromeAndBadges(d) {
   const badgeOv = document.getElementById("nav-badge-overview");
   if (badgeOv) badgeOv.hidden = !paused;
 
+  const heroHubPill = document.getElementById("hero-hub-only-pill");
+  if (heroHubPill) {
+    const isHubOnly = !!d.hub_only;
+    heroHubPill.hidden = !isHubOnly;
+    heroHubPill.textContent = tr().heroHubOnlyPill;
+  }
+
   const mounts = normalizeMounts(d);
   const bWs = document.getElementById("nav-badge-workspace");
   if (bWs) {
@@ -2568,7 +2638,7 @@ function renderActiveView(d) {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.4";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.5";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -2680,7 +2750,7 @@ async function openFolderPicker(target, initialPath) {
   openModal("folder-dialog");
   const startPath = initialPath !== undefined
     ? initialPath
-    : (target === "workspace" ? (latestData && latestData.workspace_root || "") : "");
+    : (target === "workspace" ? ((latestData && !latestData.hub_only && latestData.workspace_root) || "") : "");
   await loadFolderPath(startPath);
 }
 
@@ -2731,10 +2801,14 @@ async function selectCurrentFolder() {
   if (!chosen || fpState.is_drives) return;
   if (folderTarget === "workspace") {
     try {
-      await apiPost("/_local/api/config", { workspace_root: chosen });
+      const wasHubOnly = !!(latestData && latestData.hub_only);
+      const payload = wasHubOnly
+        ? { workspace_root: chosen, hub_only: false }
+        : { workspace_root: chosen };
+      await apiPost("/_local/api/config", payload);
       closeModal("folder-dialog");
-      showToast(tr().toastWsUpdated);
-      refresh(false);
+      showToast(wasHubOnly ? tr().toastHubOnlyAttached : tr().toastWsUpdated);
+      await refresh(false);
     } catch (e) { setDlgErr("fp-err", e.message); }
   } else if (folderTarget === "onboarding") {
     document.getElementById("ob-ws-input").value = chosen;
@@ -3282,6 +3356,24 @@ function buildConnectSnippet(tab) {
   }
   if (tab === "cli") {
     return 'claude mcp add --transport http gembridge "' + url + '" \\\n  --header "Authorization: Bearer <YOUR_GATEWAY_TOKEN>"';
+  }
+  if (tab === "codex") {
+    return '# ~/.codex/config.toml\n[mcp_servers.gembridge]\nurl = "' + url + '"\nhttp_headers = { "Authorization" = "Bearer <YOUR_GATEWAY_TOKEN>" }';
+  }
+  if (tab === "opencode") {
+    return JSON.stringify({
+      "$schema": "https://opencode.ai/config.json",
+      mcp: {
+        gembridge: {
+          type: "remote",
+          url: url,
+          enabled: true,
+          headers: {
+            Authorization: "Bearer <YOUR_GATEWAY_TOKEN>"
+          }
+        }
+      }
+    }, null, 2);
   }
   return JSON.stringify({
     mcpServers: {
@@ -3898,9 +3990,11 @@ function renderCollabThreads() {
 
 function collabKindPillClass(kind) {
   const k = String(kind || "").toLowerCase();
+  if (k === "blocked" || k === "blocker") return "danger";
   if (k === "directive") return "warn";
-  if (k === "handoff") return "info";
-  if (k === "finding") return "ok";
+  if (k === "handoff" || k === "task") return "info";
+  if (k === "finding" || k === "done") return "ok";
+  if (k === "claim") return "accent";
   return "";
 }
 
@@ -3940,8 +4034,15 @@ function renderCollabPosts() {
       ? p.refs.map(r => String(r).trim()).filter(Boolean)
       : (typeof p.refs === "string" && p.refs.trim() ? [p.refs.trim()] : []);
     const hasFoot = !!(wt || branch || refs.length);
+    const structEntries = (p.structured && typeof p.structured === "object" && !Array.isArray(p.structured))
+      ? Object.entries(p.structured).filter(([k, v]) => k && String(v ?? "").trim())
+      : [];
+    const postCls = "collab-post" +
+      (isHuman ? " is-human" : "") +
+      (kind === "handoff" ? " is-handoff" : "") +
+      ((kind === "blocked" || kind === "blocker") ? " is-blocked" : "");
 
-    return '<article class="collab-post' + (isHuman ? ' is-human' : '') + '">' +
+    return '<article class="' + postCls + '">' +
       '<div class="collab-post-head">' +
         '<div class="collab-post-meta">' +
           '<span class="meta-tag">#' + esc(seq) + '</span>' +
@@ -3958,6 +4059,13 @@ function renderCollabPosts() {
         '</div>' +
       '</div>' +
       '<div class="collab-post-body">' + esc(p.body || "") + '</div>' +
+      (structEntries.length
+        ? '<div class="collab-post-structured">' +
+            structEntries.map(([sk, sv]) =>
+              '<div class="collab-struct-line"><span class="collab-struct-k">' + esc(sk) + ':</span>' + esc(String(sv)) + '</div>'
+            ).join("") +
+          '</div>'
+        : '') +
       (hasFoot
         ? '<div class="collab-post-foot">' +
             (branch ? '<span class="chip">branch: ' + esc(branch) + '</span>' : '') +
@@ -4367,6 +4475,41 @@ document.addEventListener("click", async (ev) => {
       return;
     }
 
+    if (act === "start-hub-only") {
+      setDlgErr("ob-err", "");
+      actEl.disabled = true;
+      const subBtn = document.getElementById("ob-submit-btn");
+      if (subBtn) subBtn.disabled = true;
+      try {
+        await apiPost("/_local/api/onboarding", { hub_only: true, security_profile: obSelectedMode });
+        showToast(L.toastHubOnlyOn || L.obDone);
+        await refresh(false);
+        setView("overview");
+      } finally {
+        actEl.disabled = false;
+        if (subBtn) subBtn.disabled = false;
+      }
+      return;
+    }
+
+    if (act === "toggle-hub-only") {
+      const curHubOnly = !!(latestData && latestData.hub_only);
+      if (!curHubOnly) {
+        await apiPost("/_local/api/config", { hub_only: true });
+        showToast(L.toastHubOnlyOn);
+        await refresh(false);
+        return;
+      }
+      if (latestData && latestData.has_saved_workspace) {
+        await apiPost("/_local/api/config", { hub_only: false });
+        showToast(L.toastHubOnlyOff);
+        await refresh(false);
+        return;
+      }
+      await openFolderPicker("workspace", "");
+      return;
+    }
+
     if (act === "open-folder") {
       const target = actEl.dataset.target || "workspace";
       let initP;
@@ -4378,7 +4521,7 @@ document.addEventListener("click", async (ev) => {
         initP = (document.getElementById("ha-cwd").value || "").trim();
       } else if (target === "trust-root") {
         const curTrust = (document.getElementById("ws-trust-input").value || "").trim();
-        initP = curTrust || (latestData && latestData.workspace_root) || "";
+        initP = curTrust || ((latestData && !latestData.hub_only && latestData.workspace_root) || "");
       } else if (target === "skill-root") {
         initP = (document.getElementById("ws-skill-custom-input").value || "").trim();
       }
@@ -4492,8 +4635,11 @@ document.addEventListener("click", async (ev) => {
       return;
     }
     if (act === "copy-ui-lan-cmd") {
+      const isHubOnly = !!(latestData && latestData.hub_only);
       const wsRaw = String((latestData && latestData.workspace_root) || "/path/to/your/code");
-      const cmd = `gembridge up --workspace "${wsRaw}" --ui-lan`;
+      const cmd = isHubOnly
+        ? "gembridge up --hub-only --ui-lan"
+        : `gembridge up --workspace "${wsRaw}" --ui-lan`;
       await copyText(cmd);
       showToast(L.toastLanCmdCopied);
       return;
@@ -4955,7 +5101,7 @@ document.addEventListener("click", async (ev) => {
       return;
     }
   } catch (e) {
-    if (act === "complete-onboarding") setDlgErr("ob-err", e.message);
+    if (act === "complete-onboarding" || act === "start-hub-only") setDlgErr("ob-err", e.message);
     else showToast(t("toastErr", { msg: e.message }));
   }
 });

@@ -29,24 +29,42 @@ from .exec_policy import (
 from .security import audit_event
 
 
-_SQLITE_LOCK_RETRIES = 3
-_SQLITE_BUSY_TIMEOUT_MS = 2000
+_SQLITE_LOCK_RETRIES = 4
+_SQLITE_BUSY_TIMEOUT_MS = 10000
 
 
 def _connect_jobs_db(ctx: GatewayContext, *, busy_timeout_ms: int = _SQLITE_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
-    """Open a WAL-tuned SQLite connection to `task_jobs.db` with bounded busy_timeout."""
+    """Open a WAL-tuned SQLite connection to `task_jobs.db` with bounded busy_timeout and lock retry."""
     ctx.jobs_db.parent.mkdir(parents=True, exist_ok=True)
-    timeout_s = max(1.0, (busy_timeout_ms / 1000.0) + 1.0)
-    conn = sqlite3.connect(str(ctx.jobs_db), timeout=timeout_s)
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA temp_store=MEMORY;")
-    except Exception:
-        conn.close()
-        raise
-    return conn
+    timeout_s = max(10.0, (busy_timeout_ms / 1000.0))
+    for attempt in range(4):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(ctx.jobs_db), timeout=timeout_s)
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            return conn
+        except sqlite3.OperationalError as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            msg = str(exc).lower()
+            if attempt < 3 and ("locked" in msg or "busy" in msg):
+                time.sleep(0.03 * (attempt + 1))
+                continue
+            raise
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            raise
+    raise RuntimeError("unreachable")
 
 
 def _init_jobs_db(ctx: GatewayContext) -> None:
@@ -206,8 +224,9 @@ def _db_exec(
     fetchall: bool = False,
 ):
     for attempt in range(_SQLITE_LOCK_RETRIES):
-        conn = _connect_jobs_db(ctx)
+        conn: sqlite3.Connection | None = None
         try:
+            conn = _connect_jobs_db(ctx)
             cur = conn.execute(sql, params)
             if fetchone:
                 row = cur.fetchone()
@@ -217,17 +236,19 @@ def _db_exec(
             conn.commit()
             return None
         except sqlite3.OperationalError as exc:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             msg = str(exc).lower()
             if attempt + 1 < _SQLITE_LOCK_RETRIES and ("locked" in msg or "busy" in msg):
-                time.sleep(0.05 * (attempt + 1))
+                time.sleep(0.03 * (attempt + 1))
                 continue
             raise
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
 
 def _prune_old_jobs(ctx: GatewayContext) -> None:

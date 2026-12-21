@@ -29,11 +29,14 @@ GemBridge MCP Hub's Streamable HTTP transport and OAuth 2.1 PKCE client:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+import errno
 import http.client
 import ipaddress
 import re
 import socket
 import ssl
+import time
 from typing import Any
 import urllib.parse
 import zlib
@@ -393,7 +396,7 @@ def validate_http_headers(headers: dict[str, Any] | None) -> dict[str, str]:
     return cleaned
 
 
-def resolve_and_pin_host(
+def resolve_and_pin_hosts(
     url: str,
     *,
     target_role: str = "mcp",
@@ -402,10 +405,11 @@ def resolve_and_pin_host(
     allow_private_network: bool = False,
     self_bind_port: int | None = None,
     self_public_url: str = "",
-) -> tuple[str, int, str, str]:
+) -> tuple[list[str], int, str, str]:
     """
     Validate `url`, perform a SINGLE DNS lookup (fail-closed), verify EVERY returned IP
-    against the two-tier SSRF policy, and return `(pinned_ip, port, host, scheme)`.
+    against the two-tier SSRF policy, and return `(pinned_ips, port, host, scheme)` with
+    deduplicated validated addresses ordered `[IPv4..., IPv6...]`.
     """
     role = str(target_role or "mcp").strip().lower()
     if role == "oauth":
@@ -499,9 +503,36 @@ def resolve_and_pin_host(
                 f"Blocked SSRF target {host!r} -> {ip_obj} ({bucket}) under {role}/{scheme} policy"
             )
 
-    # Prefer IPv4 when both v4 & v6 passed validation (avoids stalled v6 blackholes on dual-stack hosts)
-    chosen = next((ip for ip in resolved_ips if isinstance(ip, ipaddress.IPv4Address)), resolved_ips[0])
-    return str(chosen), port, host, scheme
+    # Order IPv4 first, IPv6 second (preserving within-family DNS order)
+    v4_ips = [str(ip) for ip in resolved_ips if isinstance(ip, ipaddress.IPv4Address)]
+    v6_ips = [str(ip) for ip in resolved_ips if not isinstance(ip, ipaddress.IPv4Address)]
+    return [*v4_ips, *v6_ips], port, host, scheme
+
+
+def resolve_and_pin_host(
+    url: str,
+    *,
+    target_role: str = "mcp",
+    primary_url: str = "",
+    allow_private_http: bool = False,
+    allow_private_network: bool = False,
+    self_bind_port: int | None = None,
+    self_public_url: str = "",
+) -> tuple[str, int, str, str]:
+    """
+    Validate `url`, perform a SINGLE DNS lookup (fail-closed), verify EVERY returned IP
+    against the two-tier SSRF policy, and return `(pinned_ip, port, host, scheme)`.
+    """
+    pinned_ips, port, host, scheme = resolve_and_pin_hosts(
+        url,
+        target_role=target_role,
+        primary_url=primary_url,
+        allow_private_http=allow_private_http,
+        allow_private_network=allow_private_network,
+        self_bind_port=self_bind_port,
+        self_public_url=self_public_url,
+    )
+    return pinned_ips[0], port, host, scheme
 
 
 def _validate_oauth_static(
@@ -621,6 +652,39 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
 
 
+_RETRYABLE_CONNECT_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.ECONNREFUSED,
+        errno.ENETUNREACH,
+        errno.EHOSTUNREACH,
+        errno.EADDRNOTAVAIL,
+        errno.ETIMEDOUT,
+        *(
+            code
+            for code in (
+                getattr(errno, "WSAECONNREFUSED", 0),
+                getattr(errno, "WSAENETUNREACH", 0),
+                getattr(errno, "WSAEHOSTUNREACH", 0),
+                getattr(errno, "WSAEADDRNOTAVAIL", 0),
+                getattr(errno, "WSAETIMEDOUT", 0),
+            )
+            if code
+        ),
+    }
+)
+
+
+def _is_retryable_connect_error(exc: BaseException) -> bool:
+    """Return True strictly for pre-request TCP connect errors (NEVER for TLS/SSLError)."""
+    if isinstance(exc, ssl.SSLError):
+        return False
+    if isinstance(exc, (ConnectionRefusedError, TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _RETRYABLE_CONNECT_ERRNOS:
+        return True
+    return False
+
+
 def open_pinned_connection(
     pinned_ip: str,
     port: int,
@@ -636,6 +700,93 @@ def open_pinned_connection(
         ctx = ssl_ctx if ssl_ctx is not None else ssl.create_default_context()
         return PinnedHTTPSConnection(host, port=port, pinned_ip=pinned_ip, timeout=eff_t, context=ctx)
     return PinnedHTTPConnection(host, port=port, pinned_ip=pinned_ip, timeout=eff_t)
+
+
+def open_pinned_connection_with_fallback(
+    pinned_ips: Sequence[str],
+    port: int,
+    host: str,
+    scheme: str,
+    *,
+    timeout_sec: float,
+    deadline: float | None = None,
+    ssl_ctx: ssl.SSLContext | None = None,
+    bind_conn: Callable[[http.client.HTTPConnection | None], None] | None = None,
+    is_aborted: Callable[[], bool] | None = None,
+) -> tuple[http.client.HTTPConnection, str]:
+    """
+    Explicitly connect to the first reachable pre-validated IP before any HTTP bytes are sent.
+
+    Fails closed immediately on `ssl.SSLError` (cert/TLS mismatch is never retried on another IP).
+    Retries remaining validated candidates ONLY on TCP connect failures, capping per-IP connect
+    timeout to `min(5.0, max(0.5, rem / 2.0))` when fallback candidates remain and restoring the
+    remaining total deadline on the connected socket.
+    """
+    candidates = [str(ip).strip() for ip in pinned_ips if str(ip).strip()]
+    if not candidates:
+        raise ValueError(f"No validated IP addresses available for {host!r}")
+
+    eff_total = max(0.5, float(timeout_sec))
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + eff_total)
+    last_exc: BaseException | None = None
+
+    for idx, cand_ip in enumerate(candidates):
+        if is_aborted is not None and is_aborted():
+            raise RuntimeError("Pinned HTTP connection cancelled")
+        rem = eff_deadline - time.monotonic()
+        if rem <= 0:
+            if last_exc is not None:
+                raise last_exc
+            raise TimeoutError(f"Timed out connecting to {host!r} after {eff_total:.1f}s")
+
+        has_more = (idx + 1) < len(candidates)
+        connect_timeout = min(5.0, max(0.5, rem / 2.0)) if has_more else max(0.5, rem)
+        conn = open_pinned_connection(
+            cand_ip,
+            port,
+            host,
+            scheme,
+            timeout_sec=connect_timeout,
+            ssl_ctx=ssl_ctx,
+        )
+        if bind_conn is not None:
+            bind_conn(conn)
+        try:
+            conn.connect()
+        except BaseException as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if isinstance(exc, ssl.SSLError):
+                raise
+            if is_aborted is not None and is_aborted():
+                raise
+            last_exc = exc
+            if not has_more or not _is_retryable_connect_error(exc):
+                raise
+            continue
+
+        if is_aborted is not None and is_aborted():
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise RuntimeError("Pinned HTTP connection cancelled")
+
+        rem_after = max(0.5, eff_deadline - time.monotonic())
+        conn.timeout = rem_after
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(rem_after)
+            except OSError:
+                pass
+        return conn, cand_ip
+
+    if last_exc is not None:
+        raise last_exc
+    raise TimeoutError(f"Timed out connecting to {host!r}")
 
 
 def decompress_gzip_bounded(data: bytes, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
