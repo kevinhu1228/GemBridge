@@ -30,11 +30,13 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from . import config as cfg
+from . import collab_runner as collab_runner_mod
 from . import local_ui
 from . import mcp_server
 from . import office_ops
 from . import project_identity
 from . import vision_bridge
+from . import worktree_ops
 from .context import _UNSET, GatewayContext
 from .exec_policy import (
     _find_rg_exec,
@@ -1204,6 +1206,12 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "threads_count": int(col_st.get("threads_count", 0)),
         "external_memory_servers": ext_mem_servers,
     }
+    collab_dag_summary = {
+        "batches": int(col_st.get("dag_batches", 0)),
+        "total_tasks": int(col_st.get("dag_total_tasks", 0)),
+        "actionable": int(col_st.get("dag_actionable", 0)),
+        "active_tasks": int(col_st.get("dag_active_tasks", 0)),
+    }
     oauth_summary = ctx.oauth_store.list_clients_summary()
     if isinstance(oauth_summary, dict) and isinstance(oauth_summary.get("grants"), list):
         oauth_grants = oauth_summary["grants"]
@@ -1283,6 +1291,7 @@ def _build_local_ui_overview(ctx: GatewayContext) -> dict[str, Any]:
         "vision_auto": bool(snap.get("vision_auto", True)),
         "office_support": office_ops.get_office_capabilities(),
         "memory_summary": memory_summary,
+        "collab_dag_summary": collab_dag_summary,
         "mcp_tools_count": native_cnt + bridged_cnt,
         "mcp_hub": hub_ui,
         "procs": ctx.procs.list_procs(),
@@ -1591,6 +1600,9 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
     ui_events = local_ui.UiEventBroadcaster()
     setattr(ctx, "ui_events", ui_events)
     setattr(ctx, "notify_ui_changed", lambda reason="state": ui_events.notify(reason))
+    collab_runner = collab_runner_mod.get_or_create_collab_runner(ctx)
+    collab_runner._redact_fn = ctx.redact
+    collab_runner._notify_fn = lambda reason="collab": notify_ui_changed(ctx, reason)
 
     def _set_writes_paused_and_notify(paused: bool) -> bool:
         cur = ctx.set_writes_paused(paused)
@@ -2179,6 +2191,446 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
+    async def handle_local_collab_dag_list(request: Request) -> Response:
+        blocked, _peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=False, allow_bearer=False, allow_csrf=False)
+        if blocked is not None:
+            return blocked
+        qp = request.query_params
+        batch_id = (qp.get("batch_id") or "").strip()
+        scope = (qp.get("scope") or "").strip()
+        try:
+            def _fetch_dag() -> dict[str, Any]:
+                snap = ctx.runtime.snapshot()
+                eff_hub = bool(snap.get("hub_only", False))
+                ws_internal = eff_hub or cfg._paths_same_or_inside(snap["workspace_root"], ctx.home_dir)
+                ws_for_repos = None if ws_internal else snap["workspace_root"]
+                mounts_for_repos = [] if eff_hub else snap["extra_mounts"]
+                dag_res = ctx.collab.dag.list_batches_and_active(batch_id=batch_id, scope=scope)
+                prefs = dag_res.get("prefs") or {}
+                active_runs = collab_runner.list_active_map()
+                for tk in dag_res.get("tasks") or []:
+                    tk["runner"] = active_runs.get(tk["task_id"])
+                for tk_u in dag_res.get("all_tasks") or []:
+                    tk_u["runner"] = active_runs.get(tk_u["task_id"])
+                repos = worktree_ops.list_workspace_git_repos(
+                    ws_for_repos,
+                    extra_mounts=mounts_for_repos,
+                    home_dir=ctx.home_dir,
+                    recent_repos=prefs.get("recent_repos"),
+                )
+                agents = worktree_ops.detect_local_coding_agents(bind_port=ctx.bind_port)
+                runners = collab_runner_mod.discover_headless_runners(ctx.home_dir)
+                cur_disabled = tuple(snap.get("disabled_toolsets") or ())
+                return {
+                    **dag_res,
+                    "repos": repos,
+                    "agents": agents,
+                    "runners": runners,
+                    "judging_tasks": collab_runner.list_judging_ids(),
+                    "collab_toolset_enabled": "collab" not in cur_disabled,
+                }
+
+            data = await asyncio.to_thread(_fetch_dag)
+            return JSONResponse(data, status_code=200, headers=_LOCAL_NO_STORE)
+        except (ValueError, KeyError) as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=500, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_dag_task_detail(request: Request) -> Response:
+        blocked, _peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=False, allow_bearer=False, allow_csrf=False)
+        if blocked is not None:
+            return blocked
+        task_id = (request.path_params.get("task_id") or "").strip()
+        refresh_ev = (request.query_params.get("refresh") or "").strip() in ("1", "true", "yes")
+        try:
+            res = await asyncio.to_thread(
+                ctx.collab.dag.get_task_detail,
+                task_id,
+                home_dir=ctx.home_dir,
+                refresh_evidence=refresh_ev,
+            )
+            if isinstance(res.get("task"), dict):
+                res["task"]["runner"] = collab_runner.get_run_snapshot(task_id, include_output=True)
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_dag_batch_create(request: Request) -> Response:
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        body, err_resp = await _read_optional_local_json(request, max_bytes=256 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        try:
+            mode = str(body.get("mode") or "").strip().lower()
+            if mode == "clear_merged":
+                res = await asyncio.to_thread(ctx.collab.dag.clear_merged_tasks, home_dir=ctx.home_dir)
+                audit_event(ctx, peer_str, "POST", "/_local/api/collab/dag/batch", 200, {"mode": "clear_merged"})
+                notify_ui_changed(ctx, "collab")
+                return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+            if mode == "seed_demo":
+                lang = str(body.get("lang") or "zh").strip()
+                res = await asyncio.to_thread(ctx.collab.dag.seed_showcase_demo_batch, home_dir=ctx.home_dir, lang=lang)
+                audit_event(ctx, peer_str, "POST", "/_local/api/collab/dag/batch", 200, {"mode": "seed_demo"})
+                notify_ui_changed(ctx, "collab")
+                return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+
+            snap = ctx.runtime.snapshot()
+            if mode == "save_prefs":
+                eff_hub = bool(snap.get("hub_only", False))
+                ws_internal = eff_hub or cfg._paths_same_or_inside(snap["workspace_root"], ctx.home_dir)
+                ws_for_repos = None if ws_internal else snap["workspace_root"]
+                mounts_for_repos = [] if eff_hub else snap["extra_mounts"]
+                prefs = await asyncio.to_thread(
+                    ctx.collab.dag.update_cockpit_prefs,
+                    home_dir=ctx.home_dir,
+                    workspace_root=ws_for_repos,
+                    extra_mounts=mounts_for_repos,
+                    default_repo=body["default_repo"] if "default_repo" in body else None,
+                    default_engine=body["default_engine"] if "default_engine" in body else None,
+                    default_reviewer=body["default_reviewer"] if "default_reviewer" in body else None,
+                    auto_execute_chat=body["auto_execute_chat"] if "auto_execute_chat" in body else None,
+                    auto_ai_review=body["auto_ai_review"] if "auto_ai_review" in body else None,
+                )
+                cur_disabled = tuple(snap.get("disabled_toolsets") or ())
+                collab_toolset_enabled = "collab" not in cur_disabled
+                if body.get("auto_execute_chat") is True and not collab_toolset_enabled:
+                    next_disabled = [ts for ts in cur_disabled if ts != "collab"]
+                    await asyncio.to_thread(_ui_update_config, ctx, {"disabled_toolsets": next_disabled})
+                    collab_toolset_enabled = True
+                    notify_ui_changed(ctx, "config")
+                repos = await asyncio.to_thread(
+                    worktree_ops.list_workspace_git_repos,
+                    ws_for_repos,
+                    mounts_for_repos,
+                    home_dir=ctx.home_dir,
+                    recent_repos=prefs.get("recent_repos"),
+                )
+                audit_event(ctx, peer_str, "POST", "/_local/api/collab/dag/batch", 200, {"mode": "save_prefs"})
+                notify_ui_changed(ctx, "collab")
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "prefs": prefs,
+                        "repos": repos,
+                        "collab_toolset_enabled": collab_toolset_enabled,
+                    },
+                    status_code=200,
+                    headers=_LOCAL_NO_STORE,
+                )
+
+            if mode == "quick_dispatch":
+                prompt_raw = str(body.get("prompt") or "").strip()
+                if not prompt_raw:
+                    return JSONResponse({"ok": False, "error": "Enter a task instruction"}, status_code=400, headers=_LOCAL_NO_STORE)
+                first_line = prompt_raw.splitlines()[0].strip()
+                short_title = (first_line[:74] + "...") if len(first_line) > 76 else first_line
+                prefs_cur = await asyncio.to_thread(ctx.collab.dag.get_cockpit_prefs)
+                repo_hint_q = str(body.get("repo_hint") or prefs_cur.get("default_repo") or ".").strip()
+                eng_q = str(body.get("engine") or prefs_cur.get("default_engine") or "codex").strip()
+                v_cmd_q = str(body.get("verify_cmd") or "").strip()
+                want_auto = bool(body.get("auto_run", True)) and eng_q not in ("chat-direct", "")
+                body = {
+                    "title": short_title,
+                    "scope": str(body.get("scope") or "global"),
+                    "repo_hint": repo_hint_q,
+                    "auto_run": want_auto,
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "title": short_title,
+                            "goal": prompt_raw,
+                            "assigned_agent": eng_q or "any",
+                            "verify_cmd": v_cmd_q,
+                        }
+                    ],
+                }
+
+            title = str(body.get("title") or "").strip()
+            scope = str(body.get("scope") or "global").strip()
+            repo_hint = str(body.get("repo_hint") or ".").strip()
+            tasks = body.get("tasks")
+            if not isinstance(tasks, list) or not tasks:
+                return JSONResponse({"ok": False, "error": "Provide at least one task node"}, status_code=400, headers=_LOCAL_NO_STORE)
+            res = await asyncio.to_thread(
+                ctx.collab.dag.create_batch_with_tasks,
+                home_dir=ctx.home_dir,
+                workspace_root=snap["workspace_root"],
+                extra_mounts=snap["extra_mounts"],
+                title=title,
+                scope=scope,
+                repo_hint=repo_hint,
+                tasks=tasks,
+                author="Chief",
+                trust_tier="human",
+            )
+            auto_start = bool(body.get("auto_run", False))
+            started_ids: list[str] = []
+            if auto_start:
+                for tk in (res.get("tasks") or [])[:4]:
+                    if tk.get("status") == "queued":
+                        try:
+                            await asyncio.to_thread(
+                                collab_runner.start_task_run,
+                                dag_mgr=ctx.collab.dag,
+                                home_dir=ctx.home_dir,
+                                task_id=str(tk["task_id"]),
+                            )
+                            started_ids.append(str(tk["task_id"]))
+                        except Exception:
+                            break
+                if started_ids:
+                    res = await asyncio.to_thread(
+                        ctx.collab.dag.list_batches_and_active,
+                        batch_id=str((res.get("active_batch") or {}).get("batch_id") or ""),
+                    )
+                    active_runs = collab_runner.list_active_map()
+                    for tk in res.get("tasks") or []:
+                        tk["runner"] = active_runs.get(tk["task_id"])
+            res["auto_started"] = started_ids
+            audit_event(ctx, peer_str, "POST", "/_local/api/collab/dag/batch", 200, {"title": title[:40], "tasks": len(tasks), "auto_started": len(started_ids)})
+            notify_ui_changed(ctx, "collab")
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_dag_batch_delete(request: Request) -> Response:
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        batch_id = (request.path_params.get("batch_id") or "").strip()
+        if not batch_id:
+            return JSONResponse({"ok": False, "error": "Missing batch_id"}, status_code=400, headers=_LOCAL_NO_STORE)
+        try:
+            res = await asyncio.to_thread(ctx.collab.dag.delete_batch, home_dir=ctx.home_dir, batch_id=batch_id)
+            audit_event(ctx, peer_str, "POST", f"/_local/api/collab/dag/batches/{batch_id}/delete", 200, {"batch_id": batch_id})
+            notify_ui_changed(ctx, "collab")
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_dag_task_add(request: Request) -> Response:
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        body, err_resp = await _read_optional_local_json(request, max_bytes=128 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        try:
+            res = await asyncio.to_thread(
+                ctx.collab.dag.add_task_to_batch,
+                batch_id=str(body.get("batch_id") or ""),
+                title=str(body.get("title") or ""),
+                goal=str(body.get("goal") or ""),
+                criteria=body.get("criteria"),
+                depends_on=body.get("depends_on") if isinstance(body.get("depends_on"), list) else [],
+                assigned_agent=str(body.get("assigned_agent") or "claude-code"),
+                verify_cmd=str(body.get("verify_cmd") or ""),
+                author="Chief",
+                trust_tier="human",
+            )
+            audit_event(ctx, peer_str, "POST", "/_local/api/collab/dag/tasks", 200, {"batch_id": str(body.get("batch_id") or "")})
+            notify_ui_changed(ctx, "collab")
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
+    async def handle_local_collab_dag_task_action(request: Request) -> Response:
+        blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
+        if blocked is not None:
+            return blocked
+        task_id = (request.path_params.get("task_id") or "").strip()
+        body, err_resp = await _read_optional_local_json(request, max_bytes=128 * 1024)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+        op = str(body.get("op") or "").strip().lower()
+        try:
+            if op == "approve":
+                res = await asyncio.to_thread(ctx.collab.dag.approve_dispatch, task_id=task_id)
+            elif op == "approve_batch":
+                res = await asyncio.to_thread(ctx.collab.dag.approve_dispatch, batch_id=str(body.get("batch_id") or ""))
+            elif op == "start_worktree":
+                agent = str(body.get("agent") or "local-worker").strip()
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.claim_task,
+                    home_dir=ctx.home_dir,
+                    task_id=task_id,
+                    worker_agent=agent,
+                )
+            elif op == "capture_evidence":
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.submit_for_review,
+                    home_dir=ctx.home_dir,
+                    task_id=task_id,
+                    summary=str(body.get("summary") or ""),
+                    actor="Chief",
+                )
+            elif op == "verify":
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.run_task_verification,
+                    home_dir=ctx.home_dir,
+                    task_id=task_id,
+                    verify_cmd=str(body.get("verify_cmd") or ""),
+                )
+            elif op == "answer":
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.answer_question,
+                    task_id=task_id,
+                    answer=str(body.get("answer") or ""),
+                )
+            elif op == "rework":
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.request_rework,
+                    task_id=task_id,
+                    review_note=str(body.get("review_note") or ""),
+                    assigned_agent=str(body.get("assigned_agent") or ""),
+                    force_reset_rounds=bool(body.get("reset_rounds", False)),
+                )
+            elif op == "ai_review":
+                res = await asyncio.to_thread(
+                    collab_runner.run_ai_review,
+                    dag_mgr=ctx.collab.dag,
+                    home_dir=ctx.home_dir,
+                    task_id=task_id,
+                    preferred_reviewer=str(body.get("reviewer") or ""),
+                    lang=str(body.get("lang") or "zh"),
+                )
+            elif op == "steer":
+                steer_note = str(body.get("review_note") or body.get("prompt") or "").strip()
+                if not steer_note:
+                    return JSONResponse({"ok": False, "error": "Enter a steering instruction"}, status_code=400, headers=_LOCAL_NO_STORE)
+                pref_eng = str(body.get("engine") or body.get("assigned_agent") or "").strip()
+                await asyncio.to_thread(collab_runner.stop_task, task_id)
+                await asyncio.to_thread(
+                    ctx.collab.dag.request_rework,
+                    task_id=task_id,
+                    review_note=steer_note,
+                    assigned_agent=pref_eng,
+                    human_steer=True,
+                )
+                res = await asyncio.to_thread(
+                    collab_runner.start_task_run,
+                    dag_mgr=ctx.collab.dag,
+                    home_dir=ctx.home_dir,
+                    task_id=task_id,
+                    preferred_engine=pref_eng,
+                )
+            elif op == "discard":
+                await asyncio.to_thread(collab_runner.stop_task, task_id)
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.discard_task,
+                    home_dir=ctx.home_dir,
+                    task_id=task_id,
+                )
+            elif op == "accept":
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.accept_and_merge,
+                    home_dir=ctx.home_dir,
+                    task_id=task_id,
+                )
+                prefs_acc = res.get("prefs") or {}
+                if bool(body.get("auto_next", True)) and bool(prefs_acc.get("auto_execute_chat", False)):
+                    launched_next: list[str] = []
+                    def_eng_acc = str(prefs_acc.get("default_engine") or "").strip()
+                    for tk_n in (res.get("tasks") or [])[:4]:
+                        if tk_n.get("status") == "queued":
+                            r_snap = collab_runner.get_run_snapshot(str(tk_n["task_id"]), include_output=False)
+                            if r_snap and r_snap.get("status") in ("starting", "running"):
+                                continue
+                            try:
+                                await asyncio.to_thread(
+                                    collab_runner.start_task_run,
+                                    dag_mgr=ctx.collab.dag,
+                                    home_dir=ctx.home_dir,
+                                    task_id=str(tk_n["task_id"]),
+                                    preferred_engine=str(tk_n.get("assigned_agent") or def_eng_acc),
+                                )
+                                launched_next.append(str(tk_n["task_id"]))
+                            except Exception:
+                                break
+                    if launched_next:
+                        active_bid_acc = str((res.get("active_batch") or {}).get("batch_id") or "")
+                        res = await asyncio.to_thread(ctx.collab.dag.list_batches_and_active, batch_id=active_bid_acc)
+                        res["auto_started"] = launched_next
+            elif op == "auto_run":
+                pref_eng = str(body.get("engine") or "").strip()
+                res = await asyncio.to_thread(
+                    collab_runner.start_task_run,
+                    dag_mgr=ctx.collab.dag,
+                    home_dir=ctx.home_dir,
+                    task_id=task_id,
+                    preferred_engine=pref_eng,
+                )
+            elif op == "auto_run_ready":
+                bid = str(body.get("batch_id") or "").strip()
+                await asyncio.to_thread(ctx.collab.dag.approve_dispatch, batch_id=bid)
+                cur_state = await asyncio.to_thread(ctx.collab.dag.list_batches_and_active, batch_id=bid)
+                launched: list[str] = []
+                for tk in cur_state.get("tasks") or []:
+                    if len(launched) >= 4:
+                        break
+                    if tk.get("status") == "queued":
+                        r_snap = collab_runner.get_run_snapshot(str(tk["task_id"]), include_output=False)
+                        if r_snap and r_snap.get("status") in ("starting", "running"):
+                            continue
+                        try:
+                            await asyncio.to_thread(
+                                collab_runner.start_task_run,
+                                dag_mgr=ctx.collab.dag,
+                                home_dir=ctx.home_dir,
+                                task_id=str(tk["task_id"]),
+                            )
+                            launched.append(str(tk["task_id"]))
+                        except ValueError:
+                            break
+                res = await asyncio.to_thread(ctx.collab.dag.list_batches_and_active, batch_id=bid)
+                res["launched"] = launched
+            elif op == "stop_runner":
+                res = await asyncio.to_thread(collab_runner.stop_task, task_id)
+            elif op == "open_folder":
+                kind = str(body.get("folder") or "handoff").strip().lower()
+                detail = await asyncio.to_thread(ctx.collab.dag.get_task_detail, task_id, home_dir=ctx.home_dir)
+                task_obj = detail["task"]
+                c_root = worktree_ops.managed_collab_root(ctx.home_dir)
+                if kind == "worktree" and task_obj.get("worktree_path"):
+                    target_dir = worktree_ops._ensure_inside(Path(str(task_obj["worktree_path"])), c_root / "wt")
+                else:
+                    target_dir = worktree_ops.ensure_task_handoff_dir(ctx.home_dir, task_id)
+                if not target_dir.is_dir():
+                    return JSONResponse({"ok": False, "error": "Folder does not exist on disk"}, status_code=404, headers=_LOCAL_NO_STORE)
+                if not peer_str.startswith(("127.0.0.1", "::1")):
+                    return JSONResponse({"ok": False, "error": "Explorer open is restricted to local desktop loopback"}, status_code=403, headers=_LOCAL_NO_STORE)
+                if sys.platform == "win32":
+                    os.startfile(str(target_dir))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(target_dir)])
+                else:
+                    subprocess.Popen(["xdg-open", str(target_dir)])
+                res = {"ok": True, "opened": str(target_dir)}
+            else:
+                return JSONResponse({"ok": False, "error": f"Unknown DAG task op: {op!r}"}, status_code=400, headers=_LOCAL_NO_STORE)
+
+            audit_event(ctx, peer_str, "POST", f"/_local/api/collab/dag/tasks/{task_id}/action", 200, {"op": op, "task_id": task_id})
+            notify_ui_changed(ctx, "collab")
+            return JSONResponse(res, status_code=200, headers=_LOCAL_NO_STORE)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
+        except (ValueError, RuntimeError) as exc:
+            return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
+
     async def handle_local_oauth_grant_alias(request: Request) -> Response:
         blocked, peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=True, allow_bearer=True, allow_csrf=True)
         if blocked is not None:
@@ -2371,6 +2823,12 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         Route("/_local/api/collab/post", handle_local_collab_post, methods=["POST"]),
         Route("/_local/api/collab/promote", handle_local_collab_promote, methods=["POST"]),
         Route("/_local/api/collab/leases/{lease_id}/release", handle_local_collab_lease_release, methods=["POST"]),
+        Route("/_local/api/collab/dag", handle_local_collab_dag_list, methods=["GET"]),
+        Route("/_local/api/collab/dag/tasks/{task_id}", handle_local_collab_dag_task_detail, methods=["GET"]),
+        Route("/_local/api/collab/dag/batch", handle_local_collab_dag_batch_create, methods=["POST"]),
+        Route("/_local/api/collab/dag/batches/{batch_id}/delete", handle_local_collab_dag_batch_delete, methods=["POST"]),
+        Route("/_local/api/collab/dag/tasks", handle_local_collab_dag_task_add, methods=["POST"]),
+        Route("/_local/api/collab/dag/tasks/{task_id}/action", handle_local_collab_dag_task_action, methods=["POST"]),
     ]
 
     return [*extra_local_routes, *local_ui_routes]

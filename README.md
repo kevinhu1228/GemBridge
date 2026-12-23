@@ -34,7 +34,7 @@ Need read-only audit mode? Run `uvx gembridge up --workspace /path/to/code --rea
 
 ## Why GemBridge
 
-- **Web-AI <-> Local Coding Agent Zero-Loss Handoff**: Plan or audit in **Gemini / Claude Web** and execute in **Claude Code, Codex, OpenCode, Cursor, or Antigravity** via one shared board (`collab_board`), advisory file leases, and live Git verification.
+- **Isolated-Worktree Collab Cockpit & Independent AI Cross-Review**: Dispatch tasks from `/ui` or **Gemini / Claude Web** (`collab_board(action='dag_plan')`) into isolated Git safe copies via **Claude Code, Codex, Gemini CLI, Antigravity, OpenCode**, or inline patches; an independent peer AI cross-reviews the diff and gives a plain-language merge verdict before 1-click merge.
 - **Native Remote MCP (`/mcp`) & OAuth 2.1**: Streamable HTTP for Gemini Web, Claude Web, and Meta Muse via Tailscale Funnel, `cloudflared`, or custom HTTPS proxies, protected by 2-min one-time pairing codes and PKCE.
 - **Loopback-Only Console (`/ui`)**: Local 6-language control panel returns `404` on any proxy request, with opt-in token-gated `--ui-lan` mode for headless Linux.
 - **Profiles, Snapshots & Redaction**: Live-switch `power`, `standard`, and `readonly` profiles or `/mcp/ro`, backed by pre-mutation snapshots, 1-click diff rollback, and 32-pattern secret redaction.
@@ -45,7 +45,7 @@ Need read-only audit mode? Run `uvx gembridge up --workspace /path/to/code --rea
 <summary><strong>Already using Gemini Desktop App or GitHub Web integration? Why GemBridge?</strong></summary>
 
 - **Uncommitted dirty working tree & real local runners**: Inspect live `git diff` edits and run local test/build suites (`pytest`, `npm`, `cargo`, dev servers) before committing or pushing.
-- **Cross-vendor Web-AI <-> Local Coding Agent handoff**: Coordinate Gemini / Claude Web planning and independent diff verification with Claude Code, Codex, OpenCode, Cursor, or Antigravity on one shared board.
+- **Isolated safe-copy builds & independent AI Judge**: Run multi-agent DAG workflows in isolated Git worktrees without touching your main branch, cross-audited by a separate AI engine with 1-click auto-fix and merge.
 - **Multi-machine MCP Hub & pure router mode**: Bridge local `stdio` and remote GPU/VPS/NAS HTTP MCP servers behind one endpoint, or run as a folderless Pure MCP Hub Router in 1 click.
 - **32-pattern secret redaction & 1-click snapshot rollback**: Pre-mutation checkpoints, PathJail secret exclusions, and browser-native HTTPS support across Google Workspace accounts and all regions.
 

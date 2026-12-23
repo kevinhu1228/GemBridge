@@ -317,7 +317,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "local_http_check",
-        "description": "Probe a localhost HTTP dev server (ports 1024..65535); blocks control ports, disables redirects, redacts secrets.",
+        "description": "Probe localhost HTTP dev server (1024..65535; blocks control ports, no redirects, redacted).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -422,7 +422,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "checkpoints_manage",
-        "description": "List, inspect diffs, or atomically restore automatic pre-mutation file checkpoints.",
+        "description": "List, diff, or atomically restore pre-mutation file checkpoints.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -437,7 +437,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_manage",
-        "description": "Manage persistent local memory across sessions ('global' or 'project:<name>'); save only approved rules, decisions, or pitfalls (never secrets; pinned rules are read-only).",
+        "description": "Manage persistent memory ('global' or 'project:<name>'); save approved rules/decisions (no secrets).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -457,7 +457,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "since_seq": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Cursor from prior next_since_seq (not max_seq) for incremental polling (no query); repeat while has_more=true.",
+                    "description": "Prior next_since_seq; repeat while has_more.",
                 },
                 "status": {"type": "string", "enum": ["active", "archived", "superseded", "all"], "default": "active"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
@@ -474,15 +474,30 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "collab_board",
-        "description": "Multi-client/multi-agent collab board and advisory file leases (read, post, resume, threads, blockers, claim/release leases); optional structured gate via require_structured=true.",
+        "description": "Collab board, isolated-worktree tasks (dag_plan/dag_list/dag_claim/dag_submit/dag_ask), and leases.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["read", "post", "resume", "threads", "blockers", "claim_lease", "release_lease", "leases"],
+                    "enum": [
+                        "read",
+                        "post",
+                        "resume",
+                        "threads",
+                        "blockers",
+                        "claim_lease",
+                        "release_lease",
+                        "leases",
+                        "dag_list",
+                        "dag_plan",
+                        "dag_claim",
+                        "dag_submit",
+                        "dag_ask",
+                    ],
                 },
-                "body": {"type": "string"},
+                "title": {"type": "string", "description": "dag_plan title (or use body)."},
+                "body": {"type": "string", "description": "Post text, question, summary, or dag_plan title."},
                 "scope": {"type": "string", "description": "'global' or 'project:<name>'."},
                 "thread_id": {"type": "string"},
                 "kind": {"type": "string", "enum": ["handoff", "finding", "question", "directive", "claim", "done", "blocked"]},
@@ -494,13 +509,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "structured": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "blocked: blocked_by/unblocked_by/advances_while_blocked; done: diff/tests/risks/next_step plus optional report (workspace-relative path to the full report file).",
+                    "description": "blocked: blocked_by/unblocked_by/advances_while_blocked; done: diff/tests/risks/next_step, report?.",
                 },
                 "require_structured": {"type": "boolean", "default": False},
                 "since_seq": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Cursor from prior next_since_seq (not max_seq); repeat while has_more=true.",
+                    "description": "Prior next_since_seq; repeat while has_more.",
                 },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
                 "paths": {"type": "array", "items": {"type": "string"}},
@@ -512,6 +527,19 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "include_expired": {"type": "boolean", "default": False},
                 "include_resolved": {"type": "boolean", "default": False},
                 "stale_after_sec": {"type": "number", "description": "Stale threshold sec (0=off)."},
+                "batch_id": {"type": "string"},
+                "task_id": {"type": "string"},
+                "repo_hint": {"type": "string", "description": "Repo path/@mount/name from dag_list.repos."},
+                "tasks": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "dag_plan: [{id?,title,goal?,depends_on?,assigned_agent?,verify_cmd?,criteria?,changes?}]; inline changes stages to worktree.",
+                },
+                "changes": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Worktree edits: [{path,content} or {path,search,replace}].",
+                },
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -543,7 +571,7 @@ MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
 
 MCP_PROC_TOOL_DEFINITION: dict[str, Any] = {
     "name": "proc_manage",
-    "description": "Manage long-lived workspace background processes (dev servers, watchers, REPLs) in Power mode with ready_pattern/wait_port and wait_sec long-polling.",
+    "description": "Manage background workspace processes (Power mode; ready_pattern, wait_port, wait_sec).",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -877,7 +905,7 @@ def _is_collab_board_readonly(arguments: dict[str, Any]) -> bool:
     raw = arguments.get("action")
     if not isinstance(raw, str):
         return False
-    return raw.strip().lower() in ("read", "resume", "threads", "blockers", "leases")
+    return raw.strip().lower() in ("read", "resume", "threads", "blockers", "leases", "dag_list")
 
 
 def _build_tool_registry() -> dict[str, ToolSpec]:
@@ -1170,7 +1198,7 @@ def build_effective_tool_defs(
                 td["inputSchema"]["properties"]["action"]["enum"] = ["search", "get", "stats"]
                 td["annotations"]["idempotentHint"] = True
             elif td["name"] == "collab_board":
-                td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "blockers", "leases"]
+                td["inputSchema"]["properties"]["action"]["enum"] = ["read", "resume", "threads", "blockers", "leases", "dag_list"]
                 td["annotations"]["idempotentHint"] = True
     else:
         if eff_allowed:

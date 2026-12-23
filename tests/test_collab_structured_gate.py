@@ -676,7 +676,7 @@ class TestCollabStructuredGateAsgiAndMcp(unittest.TestCase):
                     tools = (list_res.get("result") or {}).get("tools") or []
                     cb_tool = next(t for t in tools if t["name"] == "collab_board")
                     ro_enum = cb_tool["inputSchema"]["properties"]["action"]["enum"]
-                    self.assertEqual(ro_enum, ["read", "resume", "threads", "blockers", "leases"])
+                    self.assertEqual(ro_enum, ["read", "resume", "threads", "blockers", "leases", "dag_list"])
                     self.assertIn("include_resolved", cb_tool["inputSchema"]["properties"])
                     self.assertTrue(cb_tool["annotations"]["readOnlyHint"])
 

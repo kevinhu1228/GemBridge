@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -730,6 +731,45 @@ async def handle_memory_export(ctx: GatewayContext, request: Request) -> JSONRes
         return _error_json(ctx, 400, str(e))
 
 
+_TUNNEL_PROXY_HDR_PREFIXES = ("x-forwarded-", "cf-", "tailscale-")
+_TUNNEL_PROXY_HDR_EXACT = frozenset(
+    {
+        "forwarded",
+        "via",
+        "x-real-ip",
+        "true-client-ip",
+        "cdn-loop",
+        "x-nginx-proxy",
+        "x-original-forwarded-for",
+        "fly-client-ip",
+        "fastly-client-ip",
+        "x-envoy-external-address",
+    }
+)
+
+
+def _is_direct_loopback_worker(request: Request) -> bool:
+    """True only when request came directly from 127.0.0.1/::1 without any tunnel or reverse-proxy headers."""
+    client = request.client
+    host = (client.host if client else "").strip()
+    if host not in ("127.0.0.1", "::1"):
+        return False
+    for raw_k, _ in request.headers.raw:
+        k = raw_k.decode("latin-1").lower()
+        if k in _TUNNEL_PROXY_HDR_EXACT or any(k.startswith(p) for p in _TUNNEL_PROXY_HDR_PREFIXES):
+            return False
+    return True
+
+
+def _notify_ui_collab(ctx: GatewayContext) -> None:
+    cb = getattr(ctx, "notify_ui_changed", None)
+    if callable(cb):
+        try:
+            cb("collab")
+        except Exception:
+            pass
+
+
 async def handle_collab_posts_list(ctx: GatewayContext, request: Request) -> JSONResponse:
     ok, err = await _check_auth_async(ctx, request)
     if not ok:
@@ -738,6 +778,43 @@ async def handle_collab_posts_list(ctx: GatewayContext, request: Request) -> JSO
     qp = request.query_params
     try:
         scope = (qp.get("scope") or "").strip()
+        if _parse_bool_flag(qp.get("dag_only"), False):
+            task_id = (qp.get("task_id") or "").strip()
+            batch_id = (qp.get("batch_id") or "").strip()
+            if task_id:
+                res = await asyncio.to_thread(ctx.collab.dag.get_task_detail, task_id, home_dir=ctx.home_dir)
+            else:
+                from .. import collab_runner as collab_runner_mod
+                from .. import config as cfg_mod
+                from .. import worktree_ops
+
+                def _list_dag_with_targets() -> dict[str, Any]:
+                    snap = ctx.runtime.snapshot()
+                    eff_hub = bool(snap.get("hub_only", False))
+                    ws_internal = eff_hub or cfg_mod._paths_same_or_inside(snap["workspace_root"], ctx.home_dir)
+                    ws_for_repos = None if ws_internal else snap["workspace_root"]
+                    mounts_for_repos = [] if eff_hub else snap["extra_mounts"]
+                    dag_res = ctx.collab.dag.list_batches_and_active(batch_id=batch_id, scope=scope)
+                    prefs_l = dag_res.get("prefs") or {}
+                    repos = worktree_ops.list_workspace_git_repos(
+                        ws_for_repos,
+                        extra_mounts=mounts_for_repos,
+                        home_dir=ctx.home_dir,
+                        recent_repos=prefs_l.get("recent_repos"),
+                    )
+                    runners = [
+                        {
+                            "engine": r["engine"],
+                            "label": r["label"],
+                            "kind": r.get("kind", "cli"),
+                            "installed": bool(r.get("installed")),
+                        }
+                        for r in collab_runner_mod.discover_headless_runners(ctx.home_dir)
+                    ]
+                    return {**dag_res, "repos": repos, "runners": runners}
+
+                res = await asyncio.to_thread(_list_dag_with_targets)
+            return JSONResponse(res)
         thread_id = (qp.get("thread_id") or "").strip()
         kind = (qp.get("kind") or "").strip()
         since_seq = int(qp.get("since_seq") or 0)
@@ -784,6 +861,152 @@ async def handle_collab_posts_create(ctx: GatewayContext, request: Request) -> J
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
+        dag_op = str(body.get("dag_op") or "").strip().lower()
+        if dag_op:
+            is_local_worker = _is_direct_loopback_worker(request)
+            snap = ctx.runtime.snapshot()
+            if dag_op == "dag_plan":
+                from .. import collab_runner as collab_runner_mod
+
+                b_title = str(body.get("body") or body.get("title") or "").strip()
+                tasks_raw = body.get("tasks")
+                if not isinstance(tasks_raw, list) or not tasks_raw:
+                    return _error_json(ctx, 400, "'tasks' must be a non-empty list of task objects for dag_plan")
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.create_batch_with_tasks,
+                    home_dir=ctx.home_dir,
+                    workspace_root=snap["workspace_root"],
+                    extra_mounts=snap["extra_mounts"],
+                    title=b_title or "Chat Dispatched Task",
+                    scope=str(body.get("scope") or "global"),
+                    repo_hint=str(body.get("repo_hint") or "."),
+                    tasks=tasks_raw,
+                    author=caller.author,
+                    trust_tier="agent",
+                )
+                prefs = res.get("prefs") or {}
+                runner = collab_runner_mod.get_or_create_collab_runner(ctx)
+                started_ids: list[str] = []
+                judge_scheduled_ids: list[str] = []
+                active_bid = str((res.get("active_batch") or {}).get("batch_id") or "")
+                if active_bid and bool(prefs.get("auto_execute_chat", False)):
+                    res = await asyncio.to_thread(ctx.collab.dag.approve_dispatch, batch_id=active_bid)
+                    def_eng = str(prefs.get("default_engine") or "").strip()
+                    for tk in (res.get("tasks") or [])[:4]:
+                        if tk.get("status") == "queued":
+                            try:
+                                await asyncio.to_thread(
+                                    runner.start_task_run,
+                                    dag_mgr=ctx.collab.dag,
+                                    home_dir=ctx.home_dir,
+                                    task_id=str(tk["task_id"]),
+                                    preferred_engine=str(tk.get("assigned_agent") or def_eng),
+                                )
+                                started_ids.append(str(tk["task_id"]))
+                            except Exception:
+                                break
+                    if started_ids:
+                        res = await asyncio.to_thread(ctx.collab.dag.list_batches_and_active, batch_id=active_bid)
+                should_judge_inline = runner._review_override is not None or (
+                    runner._command_override is None and bool(prefs.get("auto_ai_review", False))
+                )
+                if should_judge_inline:
+                    pref_rev = str(prefs.get("default_reviewer") or "")
+                    for tk_r in res.get("tasks") or []:
+                        if tk_r.get("status") == "review" and int(tk_r.get("changed_count") or 0) > 0:
+                            if runner.schedule_ai_review_async(
+                                dag_mgr=ctx.collab.dag,
+                                home_dir=ctx.home_dir,
+                                task_id=str(tk_r["task_id"]),
+                                preferred_reviewer=pref_rev,
+                            ):
+                                judge_scheduled_ids.append(str(tk_r["task_id"]))
+                res["auto_started"] = started_ids
+                if judge_scheduled_ids:
+                    res["ai_review_scheduled"] = judge_scheduled_ids
+                audit_event(
+                    ctx,
+                    ip,
+                    "POST",
+                    "/v1/collab/posts",
+                    200,
+                    {"dag_op": "dag_plan", "author": caller.author, "auto_started": len(started_ids)},
+                )
+                _notify_ui_collab(ctx)
+                return JSONResponse(res)
+            if dag_op == "dag_claim":
+                from .. import collab_runner as collab_runner_mod
+
+                worker_name = str(body.get("to_author") or caller.author or ("local-worker" if is_local_worker else "web-worker")).strip()
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.claim_task,
+                    home_dir=ctx.home_dir,
+                    task_id=str(body.get("task_id") or ""),
+                    batch_id=str(body.get("batch_id") or ""),
+                    worker_agent=worker_name,
+                )
+                if not is_local_worker and res.get("claimed") and isinstance(res.get("task"), dict):
+                    wt_p = str(res["task"].get("worktree_path") or "").strip()
+                    if wt_p:
+                        res["worktree_context"] = await asyncio.to_thread(
+                            collab_runner_mod._collect_worktree_context,
+                            Path(wt_p),
+                            res["task"],
+                            redact_fn=ctx.redact,
+                            max_chars=32_000,
+                        )
+                        res["submit_hint"] = (
+                            "Submit edits safely to this isolated copy in 1 call via "
+                            "collab_board(action='dag_submit', task_id=..., body='summary', changes=[{path, content} or {path, search, replace}])."
+                        )
+                audit_event(ctx, ip, "POST", "/v1/collab/posts", 200, {"dag_op": "dag_claim", "worker": worker_name, "local": is_local_worker})
+                _notify_ui_collab(ctx)
+                return JSONResponse(res)
+            if dag_op == "dag_ask":
+                tid = str(body.get("task_id") or "").strip()
+                q_txt = str(body.get("body") or "").strip()
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.ask_question,
+                    task_id=tid,
+                    question=q_txt,
+                    actor=caller.author,
+                )
+                audit_event(ctx, ip, "POST", "/v1/collab/posts", 200, {"dag_op": "dag_ask", "task_id": tid})
+                _notify_ui_collab(ctx)
+                return JSONResponse(res)
+            if dag_op == "dag_submit":
+                from .. import collab_runner as collab_runner_mod
+
+                tid = str(body.get("task_id") or "").strip()
+                sum_txt = str(body.get("body") or "").strip()
+                raw_changes = body.get("changes") if isinstance(body.get("changes"), list) else None
+                res = await asyncio.to_thread(
+                    ctx.collab.dag.submit_for_review,
+                    home_dir=ctx.home_dir,
+                    task_id=tid,
+                    summary=sum_txt,
+                    changes=raw_changes,
+                    actor=caller.author,
+                )
+                prefs_sub = await asyncio.to_thread(ctx.collab.dag.get_cockpit_prefs)
+                runner = collab_runner_mod.get_or_create_collab_runner(ctx)
+                tk_sub = res.get("task") if isinstance(res.get("task"), dict) else {}
+                should_judge_sub = int(tk_sub.get("changed_count") or 0) > 0 and (
+                    runner._review_override is not None
+                    or (runner._command_override is None and bool(prefs_sub.get("auto_ai_review", False)))
+                )
+                if should_judge_sub:
+                    res["ai_review_scheduled"] = runner.schedule_ai_review_async(
+                        dag_mgr=ctx.collab.dag,
+                        home_dir=ctx.home_dir,
+                        task_id=tid,
+                        preferred_reviewer=str(prefs_sub.get("default_reviewer") or ""),
+                    )
+                audit_event(ctx, ip, "POST", "/v1/collab/posts", 200, {"dag_op": "dag_submit", "task_id": tid, "has_changes": bool(raw_changes)})
+                _notify_ui_collab(ctx)
+                return JSONResponse(res)
+            return _error_json(ctx, 400, f"Unknown dag_op: {dag_op!r}")
+
         post_body = body.get("body")
         if not isinstance(post_body, str) or not post_body.strip():
             return _error_json(ctx, 400, "'body' must be a non-empty string")

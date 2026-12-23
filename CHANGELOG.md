@@ -4,6 +4,18 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-23
+
+### Added
+- **Interactive `/ui` Collaboration Cockpit, Isolated Git Worktrees & Multi-Engine Auto-Runner (`gateway/worktree_ops.py`, `gateway/collab_dag.py`, `gateway/collab_runner.py`, `gateway/routes/state.py`, `gateway/ui_bridge.py`, `gateway/ui_assets/`)**:
+  - Added a 6-language **Collab** workbench in `/ui` (Unified Task Inbox + topological SVG DAG graph + interactive sandbox walkthrough) backed by real isolated Git worktrees (`gembridge/<task_id>`) so main working trees remain untouched until 1-click merge or discard.
+  - Added `CollabAutoRunner` supporting headless local CLIs (`codex`, `claude-code`, `gemini-cli`, `antigravity` / `agy`, `opencode`), zero-CLI cloud direct safe-copy patching (`changes` on `dag_plan` and `dag_submit`), arbitrary authorized Git repository resolution with recent-repo memory, conversational 1-sentence steering (`steer`), and provider-neutral custom stdio MCP patch workers (`<LAGK_HOME>/collab_workers.json`) with 4-backtick ```` ````text ```` lossless framing, DOM-mangled fence/`<<>>` recovery, and lane-pinned 1-turn `verify_cmd` self-healing.
+- **Zero-Code-Reading Independent AI Cross-Review Judge (`gateway/collab_runner.py`, `gateway/collab_dag.py`, `gateway/routes/state.py`, `gateway/ui_assets/`)**:
+  - Collapsed raw file diffs into a bottom `<details>` drawer by default and added `select_independent_reviewer` + `run_ai_review` / `schedule_ai_review_async` (`auto_ai_review`) so a distinct peer engine (`judge != worker`) audits the objective Git diff and verification exit code in read-only mode, returning plain-language `safe` / `caution` / `reject` verdict cards with a 1-click **Auto-fix** (`cw-apply-judge-fix`) action across both background runner completions and inline MCP submissions.
+- **Collab Lite Toolset Preset & Turn-0 Agent Discoverability (`gateway/mcp/{schemas,dispatch,instructions}.py`, `gateway/routes/state.py`, `gateway/ui_bridge.py`, `gateway/ui_assets/`)**:
+  - Added a 1-click **Collab Lite** quota-saver preset (hiding `memory`, `procs`, `checkpoints`, `net`, and `office` while keeping `collab_board` active), automatic `collab` unblocking when **Auto-run from chat** is toggled on, and an inline warning banner when Solo Lite hides `collab_board`.
+  - Unified `action='dag_plan'` guidance across all 4 memory/external-memory branches in `initialize.instructions` (`<= 1,400` chars), added `title` plus self-documenting descriptions for `body`, `repo_hint`, `tasks`, and `changes` on `collab_board` within the `<= 20,500` schema budget (and `<= 14,300` Solo Lite / 46 REST routes), and exposed authorized `repos` and sanitized `runners` in `collab_board(action='dag_list')`.
+
 ## [0.12.5] - 2026-12-21
 
 ### Security

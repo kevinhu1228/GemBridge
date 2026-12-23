@@ -194,28 +194,29 @@ def build_initialize_instructions(
     ext_mem_raw = st.get("external_memory_servers")
     ext_mem = [str(x).strip() for x in ext_mem_raw if str(x).strip()] if isinstance(ext_mem_raw, list) else []
     ext_mem_label = ", ".join(ext_mem[:3])
+    collab_guide = (
+        "Use collab_board for handoffs/leases, or action='dag_plan' to run/stage isolated-worktree tasks in /ui Collab."
+    )
     if eff_builtin_memory:
         if ext_mem:
-            collab_suffix = " Use collab_board for handoffs." if eff_collab else ""
+            collab_suffix = f" {collab_guide}" if eff_collab else ""
             parts.append(
                 f"External memory server(s) detected in MCP Hub ({ext_mem_label}): avoid split-brain dual writes (disable built-in memory in /ui).{collab_suffix}"
             )
         elif eff_collab:
             parts.append(
-                "Persist approved rules/decisions via memory_manage; use collab_board quietly for handoffs, reviews, and advisory leases."
+                "Persist rules via memory_manage; use collab_board for handoffs/leases, or action='dag_plan' to run/stage isolated-worktree tasks in /ui Collab."
             )
         else:
             parts.append("Persist approved rules/decisions via memory_manage.")
     else:
         if ext_mem:
-            collab_suffix = " Use collab_board for handoffs/leases." if eff_collab else ""
+            collab_suffix = f" {collab_guide}" if eff_collab else ""
             parts.append(
                 f"Built-in memory disabled (delegated to external memory MCP: {ext_mem_label}).{collab_suffix}"
             )
         elif eff_collab:
-            parts.append(
-                "Use collab_board quietly for cross-client handoffs, findings, and advisory leases."
-            )
+            parts.append(collab_guide)
     beacon = st.get("handoff_beacon")
     if eff_collab and isinstance(beacon, dict):
         if beacon.get("has_handoff") and beacon.get("handoff_seq"):

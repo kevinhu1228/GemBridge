@@ -104,6 +104,11 @@ __CONSOLE_CSS__
         <span class="nav-label" id="nav-lbl-overview">Overview</span>
         <span class="nav-badge warn" id="nav-badge-overview" hidden>!</span>
       </button>
+      <button type="button" class="nav-btn" data-view="collab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.4"/><circle cx="18" cy="7.5" r="2.4"/><circle cx="18" cy="17.5" r="2.4"/><path d="M8.4 6.3c3.2.2 4.2 1.2 7.2 1.2"/><path d="M6 8.4V13a4.5 4.5 0 0 0 4.5 4.5h5.1"/></svg>
+        <span class="nav-label" id="nav-lbl-collab">Collab</span>
+        <span class="nav-badge warn" id="nav-badge-collab" hidden>0</span>
+      </button>
       <button type="button" class="nav-btn" data-view="workspace">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         <span class="nav-label" id="nav-lbl-workspace">Workspace</span>
@@ -132,6 +137,11 @@ __CONSOLE_CSS__
     </nav>
 
     <div class="rail-foot">
+      <button type="button" class="rail-agent-pill" id="btn-connect-agents" data-action="open-connect-agents">
+        <span class="dot ok" aria-hidden="true"></span>
+        <span class="rail-agent-lbl" id="rail-connect-agents-lbl">Connect Agent</span>
+        <span class="rail-agent-chips" id="rail-agent-chips"></span>
+      </button>
       <div class="rail-controls">
         <div class="seg full" role="group" id="theme-group" aria-label="Appearance">
           <button type="button" data-theme-btn="light" aria-pressed="true">Light</button>
@@ -604,6 +614,7 @@ __CONSOLE_CSS__
               </div>
               <div class="row-ctrl row-ctrl-end">
                 <button type="button" class="btn btn-sm" id="ws-tok-full-btn" data-action="toolsets-preset" data-preset="full">Full</button>
+                <button type="button" class="btn btn-sm" id="ws-tok-collab-lite-btn" data-action="toolsets-preset" data-preset="collab_lite">Collab Lite</button>
                 <button type="button" class="btn btn-sm" id="ws-tok-lite-btn" data-action="toolsets-preset" data-preset="lite">Solo Lite</button>
                 <button type="button" class="btn btn-sm" id="ws-tok-prompt-btn" data-action="copy-cloud-prompt" title="MCP already injects workflow hints automatically; copy only if you want to save once into a Gem or Project">Gem/Project Preset</button>
               </div>
@@ -847,6 +858,211 @@ __CONSOLE_CSS__
         <datalist id="collab-thread-datalist">
           <option value="default"></option>
         </datalist>
+      </section>
+
+      <!-- View Collab: Chat-First Background Execution & Diff Merge Cockpit -->
+      <section class="view-section cw-root" id="view-collab" hidden aria-labelledby="cw-title">
+        <header class="cw-topbar">
+          <div class="cw-topbar-left">
+            <h1 class="cw-title" id="cw-title">Collab</h1>
+            <div class="cw-ctl-group">
+              <span class="cw-ctl-lbl" id="cw-repo-bar-lbl">Project</span>
+              <select class="select cw-repo-select" id="cw-repo-select" aria-label="Target Git repository"></select>
+              <button type="button" class="btn btn-xs" id="cw-btn-browse-repo" data-action="open-folder" data-target="collab-repo">Change...</button>
+            </div>
+            <div class="cw-ctl-group">
+              <span class="cw-ctl-lbl" id="cw-engine-bar-lbl">Worker</span>
+              <select class="select cw-engine-select" id="cw-default-engine" aria-label="Default background worker"></select>
+            </div>
+          </div>
+          <div class="cw-topbar-right">
+            <div class="cw-autoswitch-pill" id="cw-autochat-wrap">
+              <span class="cw-ctl-lbl" id="cw-autochat-lbl">Auto-run from chat</span>
+              <button type="button" class="switch sm" role="switch" id="cw-autochat-switch" aria-checked="false" aria-labelledby="cw-autochat-lbl" data-action="cw-toggle-autochat"></button>
+            </div>
+            <div class="cw-autoswitch-pill" id="cw-autojudge-wrap">
+              <span class="cw-ctl-lbl" id="cw-autojudge-lbl">AI cross-review</span>
+              <button type="button" class="switch sm" role="switch" id="cw-autojudge-switch" aria-checked="false" aria-labelledby="cw-autojudge-lbl" data-action="cw-toggle-autojudge"></button>
+            </div>
+            <select class="select cw-batch-select" id="cw-batch-select" aria-label="Active workflow" hidden></select>
+            <span class="meta-tag mono" id="cw-batch-meta" hidden></span>
+            <div class="seg" role="group" id="cw-mode-seg" aria-label="Collaboration view mode">
+              <button type="button" data-action="cw-set-mode" data-cw-mode="list" aria-pressed="true" id="cw-tab-list">Tasks</button>
+              <button type="button" data-action="cw-set-mode" data-cw-mode="canvas" aria-pressed="false" id="cw-tab-canvas">Graph</button>
+            </div>
+            <details class="cw-more-menu" id="cw-more-menu">
+              <summary class="btn btn-xs cw-more-sum" id="cw-more-btn">More &#9662;</summary>
+              <div class="cw-more-pop" role="menu">
+                <button type="button" class="cw-menu-item" id="cw-btn-new-batch" data-action="cw-open-new-batch">+ Multi-step workflow</button>
+                <button type="button" class="cw-menu-item" id="cw-btn-add-task" data-action="cw-open-add-task" hidden>+ Add step to flow</button>
+                <button type="button" class="cw-menu-item" id="cw-btn-seed-demo" data-action="cw-seed-demo">Load sandbox demo</button>
+                <button type="button" class="cw-menu-item" id="cw-btn-clear-merged" data-action="cw-clear-merged">Clear merged tasks</button>
+                <button type="button" class="cw-menu-item" id="cw-btn-show-guide" data-action="cw-show-guide">Show quick usage tip</button>
+                <button type="button" class="cw-menu-item" id="cw-btn-refresh" data-action="cw-refresh">Refresh</button>
+                <button type="button" class="cw-menu-item is-danger" id="cw-btn-del-batch" data-action="cw-delete-batch" hidden>Delete current flow</button>
+              </div>
+            </details>
+          </div>
+        </header>
+
+        <form class="cw-quickbar" id="cw-quick-form">
+          <input type="text" class="input full cw-quick-in" id="cw-quick-in" maxlength="1600" placeholder="Describe what to change and press Enter (runs in a safe copy without touching your current files)...">
+          <button type="submit" class="btn btn-primary btn-sm cw-quick-btn" id="cw-quick-btn">Start</button>
+        </form>
+
+        <div class="cw-toolset-warn" id="cw-toolset-warn" role="status" hidden>
+          <span class="cw-toolset-warn-txt" id="cw-toolset-warn-txt">Chat dispatch tool (collab_board) is hidden by Solo Lite quota mode, so remote chat agents cannot send tasks here.</span>
+          <button type="button" class="btn btn-primary btn-xs" id="cw-btn-enable-toolset" data-action="cw-enable-collab-toolset">Enable collab_board for chat</button>
+        </div>
+
+        <div class="cw-howto-strip" id="cw-howto-strip" hidden>
+          <span class="cw-howto-text" id="cw-howto-text">How it works: Type a request above or tell Gemini Chat "Send this edit to GemBridge Collab". All edits run inside an isolated safe copy; review the green/red code diff on the right and click Merge when happy.</span>
+          <button type="button" class="cw-howto-close" id="cw-howto-close" data-action="cw-dismiss-guide" aria-label="Dismiss tip">&times;</button>
+        </div>
+
+        <div class="cw-stage" id="cw-stage">
+          <div class="cw-viewport" id="cw-viewport" data-grid="on" hidden>
+            <div class="cw-plane" id="cw-plane">
+              <svg class="cw-edges-svg" id="cw-edges-svg" aria-hidden="true"></svg>
+              <div class="cw-nodes-layer" id="cw-nodes-layer"></div>
+            </div>
+
+            <div class="cw-hud" id="cw-hud">
+              <button type="button" class="cw-hud-btn" data-action="cw-zoom-out" aria-label="Zoom out">-</button>
+              <span class="cw-hud-zoom mono" id="cw-zoom-lbl">100%</span>
+              <button type="button" class="cw-hud-btn" data-action="cw-zoom-in" aria-label="Zoom in">+</button>
+              <span class="cw-hud-sep" aria-hidden="true"></span>
+              <button type="button" class="cw-hud-btn" id="cw-btn-fit" data-action="cw-zoom-fit">Fit</button>
+              <button type="button" class="cw-hud-btn" id="cw-btn-grid" data-action="cw-toggle-grid" aria-pressed="true">Grid</button>
+            </div>
+          </div>
+
+          <div class="cw-feed-col" id="cw-feed-col">
+            <div class="cw-feed-bar" id="cw-feed-bar">
+              <div class="seg" role="group" id="cw-filter-seg" aria-label="Task filter">
+                <button type="button" data-action="cw-set-filter" data-cw-filter="active" aria-pressed="true" id="cw-flt-active">Active</button>
+                <button type="button" data-action="cw-set-filter" data-cw-filter="all" aria-pressed="false" id="cw-flt-all">All</button>
+                <button type="button" data-action="cw-set-filter" data-cw-filter="merged" aria-pressed="false" id="cw-flt-merged">Merged</button>
+              </div>
+              <div class="cw-feed-acts">
+                <button type="button" class="btn btn-primary btn-xs" id="cw-btn-autorun-batch" data-action="cw-autorun-ready" hidden>Start waiting</button>
+                <button type="button" class="btn btn-xs" id="cw-btn-approve-all" data-action="cw-approve-batch" hidden>Approve all</button>
+              </div>
+            </div>
+            <div class="cw-list-view" id="cw-list-view"></div>
+          </div>
+
+          <div class="cw-empty-overlay" id="cw-empty-overlay" hidden>
+            <div class="cw-empty-card">
+              <h2 class="cw-empty-title" id="cw-empty-title">Popup-Free Background Build &amp; Merge Cockpit</h2>
+              <p class="cw-empty-desc" id="cw-empty-desc">Brainstorm in Gemini Web or Alt+G and dispatch tasks here, or type a one-line instruction above. Background workers edit and verify inside isolated Git worktrees while your main branch stays untouched until you click Merge.</p>
+              <div class="cw-empty-actions">
+                <button type="button" class="btn btn-primary" id="cw-empty-browse-btn" data-action="open-folder" data-target="collab-repo">Select Git repository folder</button>
+                <button type="button" class="btn" id="cw-empty-demo-btn" data-action="cw-seed-demo">Try sandbox demo</button>
+              </div>
+            </div>
+          </div>
+
+          <aside class="cw-drawer" id="cw-drawer" hidden aria-label="Task inspector">
+            <div class="cw-drawer-resizer" id="cw-drawer-resizer" aria-hidden="true"></div>
+            <div class="cw-drawer-top">
+              <div class="cw-drawer-badges" id="cw-dr-badges"></div>
+              <button type="button" class="btn btn-ghost btn-xs" id="cw-dr-close" data-action="cw-close-drawer" aria-label="Close inspector">&times;</button>
+            </div>
+            <div class="cw-drawer-scroll" id="cw-drawer-scroll">
+              <h2 class="cw-dr-title" id="cw-dr-title"></h2>
+              <p class="cw-dr-lineage" id="cw-dr-lineage"></p>
+
+              <div class="cw-question-box" id="cw-dr-question-box" hidden>
+                <div class="cw-q-head" id="cw-dr-q-lbl">Agent is waiting for your answer</div>
+                <div class="cw-q-body" id="cw-dr-q-text"></div>
+                <div class="cw-q-reply">
+                  <input type="text" class="input full" id="cw-dr-answer-in" maxlength="800" placeholder="Type your decision to resume execution...">
+                  <button type="button" class="btn btn-primary btn-xs" id="cw-dr-answer-btn" data-action="cw-submit-answer">Reply</button>
+                </div>
+              </div>
+
+              <div class="cw-rework-banner" id="cw-dr-rework-box" hidden>
+                <span class="cw-rw-lbl" id="cw-dr-rw-lbl">Latest instruction:</span>
+                <span id="cw-dr-rw-text"></span>
+              </div>
+
+              <details class="cw-runner-box" id="cw-dr-runner-box" hidden open>
+                <summary class="cw-runner-head">
+                  <div class="cw-runner-meta">
+                    <span class="dot ok" id="cw-dr-runner-dot" aria-hidden="true"></span>
+                    <strong id="cw-dr-runner-lbl">Worker</strong>
+                    <span class="meta-tag mono" id="cw-dr-runner-stat"></span>
+                  </div>
+                  <button type="button" class="btn btn-danger btn-xs" id="cw-dr-stop-runner" data-action="cw-stop-runner" hidden>Stop</button>
+                </summary>
+                <pre class="cw-runner-pre mono" id="cw-dr-runner-out"></pre>
+              </details>
+
+              <div class="cw-judge-card" id="cw-dr-judge-card" hidden></div>
+
+              <div class="cw-ev-card" id="cw-dr-ev-card">
+                <div class="cw-ev-head">
+                  <span class="cw-ev-head-lbl" id="cw-dr-deliv-lbl">Work summary</span>
+                  <span class="cw-ev-sha mono" id="cw-dr-sha"></span>
+                </div>
+                <p class="cw-ev-summary" id="cw-dr-summary"></p>
+
+                <div class="cw-subsec" id="cw-dr-crit-sec" hidden>
+                  <div class="cw-subsec-lbl" id="cw-dr-crit-lbl">Acceptance checks</div>
+                  <div class="cw-crit-list" id="cw-dr-crit-list"></div>
+                </div>
+
+                <details class="cw-verify-acc" id="cw-dr-verify-sec">
+                  <summary class="cw-verify-sum">
+                    <span class="cw-subsec-lbl" id="cw-dr-verify-lbl">Test / verification command</span>
+                    <span class="pill mono" id="cw-dr-verify-pill" hidden></span>
+                  </summary>
+                  <div class="cw-verify-body">
+                    <div class="cw-verify-bar">
+                      <input type="text" class="input mono cw-verify-in" id="cw-dr-verify-in" placeholder="e.g. python -m unittest">
+                      <button type="button" class="btn btn-xs" id="cw-dr-run-verify" data-action="cw-run-verify">Run test</button>
+                    </div>
+                    <pre class="cw-verify-out mono" id="cw-dr-verify-out" hidden></pre>
+                  </div>
+                </details>
+              </div>
+
+              <details class="cw-acc cw-raw-code-acc" id="cw-dr-code-acc">
+                <summary class="cw-acc-sum">
+                  <span id="cw-dr-diff-title">View raw code changes (0 files)</span>
+                  <span class="cw-code-fold-hint" id="cw-dr-diff-sub">Optional</span>
+                </summary>
+                <div class="cw-acc-body">
+                  <div class="cw-diff-acts">
+                    <button type="button" class="btn btn-xs" id="cw-dr-view-diff" data-action="cw-open-diff">Full screen</button>
+                  </div>
+                  <div class="cw-files-list" id="cw-dr-files-list"></div>
+                </div>
+              </details>
+
+              <details class="cw-acc" id="cw-dr-hist-acc">
+                <summary class="cw-acc-sum">
+                  <span id="cw-dr-hist-lbl">Task prompt &amp; execution history</span>
+                  <span class="meta-tag mono" id="cw-dr-hist-cnt">0</span>
+                </summary>
+                <div class="cw-acc-body">
+                  <div class="cw-subsec-lbl" id="cw-dr-goal-lbl">Task goal</div>
+                  <p class="cw-goal-text" id="cw-dr-goal"></p>
+                  <div class="cw-wt-path mono" id="cw-dr-wt-path"></div>
+                  <div class="cw-folder-btns">
+                    <button type="button" class="btn btn-xs" id="cw-dr-open-wt" data-action="cw-open-folder" data-folder="worktree" hidden>Open isolated folder</button>
+                    <button type="button" class="btn btn-xs" id="cw-dr-open-ho" data-action="cw-open-folder" data-folder="handoff">Open logs folder</button>
+                  </div>
+                  <div id="cw-dr-handoff-list" hidden></div>
+                  <div class="cw-hist-list" id="cw-dr-hist-list"></div>
+                </div>
+              </details>
+            </div>
+
+            <footer class="cw-verdict-bar" id="cw-dr-verdict-bar"></footer>
+          </aside>
+        </div>
       </section>
 
       <!-- View 5: Processes & Jobs -->
@@ -1291,6 +1507,80 @@ __CONSOLE_CSS__
   <div class="dlg-actions">
     <button type="button" class="btn" id="vdlg-cancel" data-action="close-dialog" data-dialog="vision-dialog" autofocus>Cancel</button>
     <button type="button" class="btn btn-primary" id="vdlg-save" data-action="save-vision-dialog">Save &amp; apply</button>
+  </div>
+</dialog>
+
+<!-- Dialog 12: Connect Local Coding Agents -->
+<dialog id="connect-agents-dialog" class="dlg-wide" closedby="any" aria-labelledby="cad-title">
+  <h2 id="cad-title">Connect Local Coding Agents</h2>
+  <p class="dlg-sub" id="cad-sub">Local coding agents connect directly to 127.0.0.1 loopback MCP to claim queued DAG tasks and work inside isolated Git worktrees, while Gemini Sentinel patrols and plans over remote MCP.</p>
+  <div class="cad-list" id="cad-list"></div>
+  <div class="dlg-actions">
+    <button type="button" class="btn btn-primary" id="cad-close" data-action="close-dialog" data-dialog="connect-agents-dialog" autofocus>Done</button>
+  </div>
+</dialog>
+
+<!-- Dialog 13: Create DAG Workflow / Add Node -->
+<dialog id="cw-batch-dialog" class="dlg-wide" closedby="any" aria-labelledby="cbd-title">
+  <h2 id="cbd-title">New DAG Workflow</h2>
+  <p class="dlg-sub" id="cbd-sub">Each task runs in an isolated Git worktree and unlocks downstream nodes only after objective Git diff acceptance.</p>
+  <div class="dlg-err" id="cbd-err"></div>
+  <div id="cbd-batch-fields">
+    <div class="field-row">
+      <div class="field">
+        <label for="cbd-title-in" id="cbd-title-lbl">Workflow title</label>
+        <input type="text" class="input full" id="cbd-title-in" maxlength="120" placeholder="e.g. v0.13.0 Feature Sprint">
+      </div>
+      <div class="field">
+        <label for="cbd-repo-sel" id="cbd-repo-lbl">Target Git repository</label>
+        <div class="dlg-input-row">
+          <select class="select full" id="cbd-repo-sel"></select>
+          <button type="button" class="btn btn-sm" id="cbd-repo-browse" data-action="open-folder" data-target="collab-dlg-repo">Browse...</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="cw-builder-head">
+    <span class="cw-subsec-lbl" id="cbd-nodes-lbl">Task nodes &amp; dependencies</span>
+    <div class="cw-builder-btns">
+      <button type="button" class="btn btn-xs" id="cbd-tpl-btn" data-action="cbd-fill-template">Load 3-node pipeline template</button>
+      <button type="button" class="btn btn-xs" id="cbd-add-row-btn" data-action="cbd-add-row">+ Add node row</button>
+    </div>
+  </div>
+  <div class="cw-builder-rows" id="cbd-rows"></div>
+  <label class="check-line check-line-top" id="cbd-autorun-wrap">
+    <input type="checkbox" id="cbd-autorun-chk" checked>
+    <span id="cbd-autorun-lbl">Automatically spawn local CLI runner for ready root tasks after creation</span>
+  </label>
+  <div class="dlg-actions">
+    <button type="button" class="btn" id="cbd-cancel" data-action="close-dialog" data-dialog="cw-batch-dialog" autofocus>Cancel</button>
+    <button type="button" class="btn btn-primary" id="cbd-submit" data-action="cbd-submit">Create workflow</button>
+  </div>
+</dialog>
+
+<!-- Dialog 14: Request Rework / Reassign Agent -->
+<dialog id="cw-rework-dialog" closedby="any" aria-labelledby="crd-title">
+  <h2 id="crd-title">Send back for rework</h2>
+  <p class="dlg-sub" id="crd-sub">Increments the round counter (up to R3/3 circuit breaker) and returns the isolated worktree for revision.</p>
+  <div class="dlg-err" id="crd-err"></div>
+  <div class="field">
+    <label for="crd-agent-sel" id="crd-agent-lbl">Assigned coding agent</label>
+    <select class="select" id="crd-agent-sel">
+      <option value="codex">OpenAI Codex</option>
+      <option value="claude-code">Claude Code</option>
+      <option value="gemini-cli">Gemini CLI</option>
+      <option value="opencode">OpenCode</option>
+      <option value="antigravity">Antigravity</option>
+      <option value="cursor">Cursor</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="crd-note-in" id="crd-note-lbl">Rework instructions</label>
+    <textarea class="textarea full" id="crd-note-in" rows="3" maxlength="1000" placeholder="Specify what failed verification or needs adjustment..."></textarea>
+  </div>
+  <div class="dlg-actions">
+    <button type="button" class="btn" id="crd-cancel" data-action="close-dialog" data-dialog="cw-rework-dialog" autofocus>Cancel</button>
+    <button type="button" class="btn btn-danger" id="crd-submit" data-action="crd-submit">Send back (R+1)</button>
   </div>
 </dialog>
 

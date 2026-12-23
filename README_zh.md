@@ -34,7 +34,7 @@ uvx gembridge up
 
 ## 核心特性
 
-- **网页 AI <-> 本地编程智能体无损接力**：在 **Gemini / Claude 网页端**规划或独立审查，通过共享协作板（`collab_board`）、文件租约与实时 Git Diff 核验无缝交接给 **Claude Code、Codex、OpenCode、Cursor 或 Antigravity** 执行。
+- **安全副本协作工作台与独立 AI 交叉盲审**：从 `/ui` 或 **Gemini / Claude 网页端**（`collab_board(action='dag_plan')`）向独立 Git 安全副本派单，支持 **Claude Code、Codex、Gemini CLI、Antigravity、OpenCode** 或零 CLI 内联补丁施工，再由另一独立 AI 交叉审码给出大白话结论后一键合并。
 - **原生远程 MCP（`/mcp`）与 OAuth 2.1**：基于 Streamable HTTP，通过 Tailscale Funnel、`cloudflared` 或自建 HTTPS 代理直连 Gemini 网页端、Claude 网页端与 Meta Muse，支持 2 分钟一次性配对码与 PKCE。
 - **纯本机回环控制面板（`/ui`）**：本地 6 语控制面板对任何经由公网代理或隧道的请求一律返回 `404`，无头 Linux 可按需开启带私网白名单与 Token 登录的 `--ui-lan`。
 - **三档权限、自动快照与凭据脱敏**：支持在 `/ui` 热切换 `power` / `standard` / `readonly` 或走 `/mcp/ro`，改前自动快照、支持一键 Diff 回滚与 32 类凭据脱敏。
@@ -45,7 +45,7 @@ uvx gembridge up
 <summary><strong>已经在用 Gemini 桌面客户端或 GitHub 网页集成？为什么还需要 GemBridge？</strong></summary>
 
 - **未提交脏工作区与真实本地测试执行器**：无需先提交推送即可直接查看实时 `git diff`，并在本机运行 `pytest`、`npm`、`cargo` 及本地开发服务器验证改动。
-- **跨厂商网页 AI <-> 本地编程智能体接力**：在同一块共享协作板上串联 Gemini / Claude 网页端的架构推演、独立 Diff 审查与 Claude Code、Codex、OpenCode、Cursor、Antigravity 的高速落地。
+- **隔离安全副本施工与独立 AI 裁判**：在独立 Git Worktree 中并行运行多智能体 DAG 任务而不触碰主分支，由另一独立 AI 盲审底层改动并支持一键返工修复与合并。
 - **多机 MCP Hub 聚合与纯路由模式**：把本机 `stdio` 与远端 GPU 工作站 / VPS / NAS 上的 HTTP MCP 汇聚到同一入口，或一键以零本地目录的纯 MCP Hub 路由器运行。
 - **32 类凭据自动脱敏与一键快照回滚**：改前自动生成文件快照、PathJail 敏感路径硬隔离，并原生支持 Google Workspace 企业账号与全操作系统/全地区浏览器接入。
 

@@ -34,9 +34,10 @@ import time
 from typing import Any, Callable
 
 from . import config as cfg
+from .collab_dag import CollabDagManager, init_dag_tables, query_dag_stats
 from .memory_store import _clip_text, _estimate_tokens, normalize_scope
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 VALID_POST_KINDS: tuple[str, ...] = ("handoff", "finding", "question", "directive", "claim", "done", "blocked")
 
@@ -208,6 +209,12 @@ class CollabStore:
         self._lease_dv_cache: tuple[int, int, float] | None = None
         self._acl_ok = False
         self._acl_err = ""
+        self.dag = CollabDagManager(
+            connect_fn=self._connect,
+            lock=self._lock,
+            redact_fn=redact_fn,
+            extra_secrets_fn=extra_secrets_fn,
+        )
         self._init_db()
 
     def _get_ro_conn_locked(self) -> sqlite3.Connection:
@@ -393,6 +400,8 @@ class CollabStore:
                         ON activity_trail (created_at DESC)
                         """
                     )
+
+                    init_dag_tables(conn)
 
                     user_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
                     if user_ver < SCHEMA_VERSION:
@@ -2341,11 +2350,13 @@ class CollabStore:
                     (now,),
                 ).fetchone()[0]
             )
+            dag_st = query_dag_stats(conn)
             return {
                 "post_count": post_count,
                 "max_seq": max_seq,
                 "active_leases": active_leases,
                 "threads_count": threads_count,
+                **dag_st,
             }
         finally:
             conn.close()

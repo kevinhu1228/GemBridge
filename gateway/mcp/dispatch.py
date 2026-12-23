@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.12.5")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.13.0")
 MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
 MAX_PIPELINE_RETURN_IMAGES = 4
 
@@ -1299,9 +1299,34 @@ async def call_mcp_tool(
                 if k in arguments and arguments[k] is not None
             }
             st, data = await dispatch_internal(rt, orig_request, "collab_leases_release", "POST", "/v1/collab/leases/release", json_body=body_rl)
+        elif act == "dag_list":
+            if "collab_posts_list" not in handlers:
+                return tool_err({"ok": False, "error": "collab_posts_list handler not registered"})
+            qp_dl: dict[str, Any] = {"dag_only": "1"}
+            for k in ("batch_id", "task_id", "scope"):
+                if arguments.get(k):
+                    qp_dl[k] = str(arguments[k]).strip()
+            st, data = await dispatch_internal(rt, orig_request, "collab_posts_list", "GET", "/v1/collab/posts", query_params=qp_dl)
+        elif act in ("dag_plan", "dag_claim", "dag_submit", "dag_ask"):
+            if eff_ro:
+                return tool_err({"ok": False, "error": f"Gateway is in read-only mode (collab_board action={act!r} disabled)"})
+            if "collab_posts_create" not in handlers:
+                return tool_err({"ok": False, "error": "collab_posts_create handler not registered"})
+            body_dag: dict[str, Any] = {"dag_op": act}
+            for k in ("title", "body", "scope", "batch_id", "task_id", "repo_hint", "tasks", "changes", "to_author", "refs"):
+                if k in arguments and arguments[k] is not None:
+                    body_dag[k] = arguments[k]
+            st, data = await dispatch_internal(rt, orig_request, "collab_posts_create", "POST", "/v1/collab/posts", json_body=body_dag)
         else:
             return tool_err(
-                {"ok": False, "error": f"Invalid collab_board action: {act!r} (expected read, post, resume, threads, blockers, claim_lease, release_lease, or leases)"}
+                {
+                    "ok": False,
+                    "error": (
+                        f"Invalid collab_board action: {act!r} "
+                        "(expected read, post, resume, threads, blockers, claim_lease, release_lease, leases, "
+                        "dag_list, dag_plan, dag_claim, dag_submit, or dag_ask)"
+                    ),
+                }
             )
     else:
         if rt.mcp_hub is not None:

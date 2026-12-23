@@ -72,14 +72,48 @@ let lastSig = {
   ovModes: "", glance: "", oauth: "", snippet: "",
   mounts: "", hub: "", hubPresets: "", toolsets: "", procsList: "", jobs: "",
   checkpoints: "", audit: "", obModes: "",
-  memList: "", collabPosts: "", collabLeases: "", collabThreads: ""
+  memList: "", collabPosts: "", collabLeases: "", collabThreads: "",
+  cwCanvas: "", cwDrawer: "", cwAgents: ""
 };
+
+let cwLoaded = false;
+let cwLoading = false;
+let cwStale = false;
+let cwMode = "list";
+let cwFilter = "active";
+let cwGuideDismissed = false;
+let cwGridOn = true;
+let cwBatches = [];
+let cwActiveBatch = null;
+let cwTasks = [];
+let cwAllTasks = [];
+let cwRepos = [];
+let cwAgents = [];
+let cwRunners = [];
+let cwPrefs = { default_repo: "", default_engine: "", auto_execute_chat: false, recent_repos: [] };
+let cwSelectedTaskId = "";
+let cwSelectedDetail = null;
+let cwLastDiffSig = "";
+let cwLastVerdictSig = "";
+let cwJudgingTaskId = "";
+let cwJudgingTasks = [];
+let cwCollabToolsetEnabled = true;
+try {
+  cwGuideDismissed = localStorage.getItem("gembridge-cw-guide-dismissed") === "1";
+} catch (e) {}
+let cwPanX = 36;
+let cwPanY = 36;
+let cwZoom = 1.0;
+let cwNeedsInitialFit = true;
+let cwBuilderMode = "batch";
+let cwBuilderRows = [];
+let lastDagSummarySig = "";
 
 try {
   const savedLang = resolveSavedLang(localStorage.getItem("gembridge-lang"));
   if (savedLang) currentLang = savedLang;
   const savedView = localStorage.getItem("gembridge-view");
-  if (["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(savedView)) currentView = savedView;
+  if (["overview", "collab", "workspace", "hub", "memory", "runtime", "activity"].includes(savedView)) currentView = savedView;
   const savedMemTab = localStorage.getItem("gembridge-mem-tab");
   if (savedMemTab === "memory" || savedMemTab === "board") memorySubTab = savedMemTab;
 } catch (e) {}
@@ -297,6 +331,7 @@ function setLang(lang) {
   renderCollabLeases();
   renderCollabThreads();
   renderCollabPosts();
+  renderCollabWorkbench();
 }
 
 function resetSigs() {
@@ -304,7 +339,7 @@ function resetSigs() {
 }
 
 function setView(v) {
-  if (!["overview", "workspace", "hub", "memory", "runtime", "activity"].includes(v)) v = "overview";
+  if (!["overview", "collab", "workspace", "hub", "memory", "runtime", "activity"].includes(v)) v = "overview";
   currentView = v;
   try { localStorage.setItem("gembridge-view", v); } catch (e) {}
   syncVisibleView();
@@ -313,6 +348,10 @@ function setView(v) {
   }
   if (latestData && !latestData.setup_required) {
     renderActiveView(latestData);
+  }
+  if (v === "collab") {
+    cwNeedsInitialFit = true;
+    ensureCollabDagLoaded();
   }
   if (v === "hub" && hubPresets === null && !hubPresetsLoading) {
     loadHubPresets(false);
@@ -325,7 +364,7 @@ function setView(v) {
 function syncVisibleView() {
   const isSetup = !!(latestData && latestData.setup_required);
   document.getElementById("view-onboarding").hidden = !isSetup;
-  ["overview", "workspace", "hub", "memory", "runtime", "activity"].forEach(v => {
+  ["overview", "collab", "workspace", "hub", "memory", "runtime", "activity"].forEach(v => {
     const sec = document.getElementById("view-" + v);
     if (sec) sec.hidden = isSetup || (currentView !== v);
   });
@@ -408,6 +447,7 @@ function applyStaticLabels() {
   // Onboarding
   setText("ob-title", L.obTitle);
   setText("ob-sub", L.obSub);
+  applyCollabWorkbenchLabels(L);
   setText("ob-s1-title", L.obS1Title);
   setText("ob-s1-desc", L.obS1Desc);
   document.getElementById("ob-ws-input").placeholder = L.obS1Ph;
@@ -544,6 +584,7 @@ function applyStaticLabels() {
   setText("ws-token-sub", L.wsTokenSub);
   setText("ws-tok-title", L.wsTokTitle);
   setText("ws-tok-full-btn", L.wsTokFullBtn);
+  setText("ws-tok-collab-lite-btn", L.wsTokCollabLiteBtn || "Collab Lite");
   setText("ws-tok-lite-btn", L.wsTokLiteBtn);
   setText("ws-tok-prompt-btn", L.wsTokPromptBtn);
   const pBtn = document.getElementById("ws-tok-prompt-btn");
@@ -1967,11 +2008,15 @@ function renderWorkspace(d) {
   const liteList = Array.isArray(tb.lite_disabled_toolsets)
     ? tb.lite_disabled_toolsets
     : ["collab", "memory", "procs", "checkpoints", "net", "office"];
+  const collabLiteList = liteList.filter(x => x !== "collab");
   const isFullPreset = disabledSet.size === 0;
   const isLitePreset = liteList.length > 0 && liteList.every(x => disabledSet.has(x));
+  const isCollabLitePreset = !isLitePreset && !disabledSet.has("collab") && collabLiteList.length > 0 && collabLiteList.every(x => disabledSet.has(x));
   const fullBtn = document.getElementById("ws-tok-full-btn");
+  const collabLiteBtn = document.getElementById("ws-tok-collab-lite-btn");
   const liteBtn = document.getElementById("ws-tok-lite-btn");
   if (fullBtn) fullBtn.className = isFullPreset ? "btn btn-sm btn-primary" : "btn btn-sm";
+  if (collabLiteBtn) collabLiteBtn.className = isCollabLitePreset ? "btn btn-sm btn-primary" : "btn btn-sm";
   if (liteBtn) liteBtn.className = isLitePreset ? "btn btn-sm btn-primary" : "btn btn-sm";
   const tsPill = document.getElementById("ws-toolsets-summary-pill");
   if (tsPill) {
@@ -2610,6 +2655,23 @@ function renderChromeAndBadges(d) {
     bRt.textContent = String(totalActive);
   }
 
+  const ds = (d && d.collab_dag_summary) || {};
+  const bCollab = document.getElementById("nav-badge-collab");
+  if (bCollab) {
+    const actCnt = Number(ds.actionable) || Number(ds.active_tasks) || 0;
+    bCollab.hidden = actCnt === 0;
+    bCollab.textContent = String(actCnt);
+  }
+  const dagSig = JSON.stringify(ds);
+  if (dagSig !== lastDagSummarySig) {
+    lastDagSummarySig = dagSig;
+    if (currentView === "collab") {
+      loadCollabDag(false);
+    } else {
+      cwStale = true;
+    }
+  }
+
   const cps = Array.isArray(d.checkpoints) ? d.checkpoints : [];
   const bAct = document.getElementById("nav-badge-activity");
   if (bAct) {
@@ -2622,6 +2684,8 @@ function renderActiveView(d) {
   if (!d || d.setup_required) return;
   if (currentView === "overview") {
     renderOverview(d);
+  } else if (currentView === "collab") {
+    renderCollabWorkbench();
   } else if (currentView === "workspace") {
     renderWorkspace(d);
   } else if (currentView === "hub") {
@@ -2638,7 +2702,7 @@ function renderActiveView(d) {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.12.5";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.13.0";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -2838,6 +2902,37 @@ async function selectCurrentFolder() {
       try { inp.focus(); } catch (e) {}
     }
     closeModal("folder-dialog");
+  } else if (folderTarget === "collab-repo") {
+    try {
+      const res = await apiPost("/_local/api/collab/dag/batch", {
+        mode: "save_prefs",
+        default_repo: chosen
+      });
+      if (res.prefs) cwPrefs = res.prefs;
+      if (Array.isArray(res.repos)) cwRepos = res.repos;
+      closeModal("folder-dialog");
+      lastSig.cwCanvas = "";
+      renderCollabWorkbench();
+      const C = tr().cw || {};
+      showToast((C.toastRepoSelected || "Selected Git repository: ") + (chosen.split(/[\\/]/).pop() || chosen));
+    } catch (e) {
+      setDlgErr("fp-err", e.message);
+    }
+  } else if (folderTarget === "collab-dlg-repo") {
+    try {
+      const res = await apiPost("/_local/api/collab/dag/batch", {
+        mode: "save_prefs",
+        default_repo: chosen
+      });
+      if (res.prefs) cwPrefs = res.prefs;
+      if (Array.isArray(res.repos)) cwRepos = res.repos;
+      closeModal("folder-dialog");
+      populateCwRepoSelect(document.getElementById("cbd-repo-sel"), (res.prefs && res.prefs.default_repo) || chosen);
+      lastSig.cwCanvas = "";
+      renderCollabWorkbench();
+    } catch (e) {
+      setDlgErr("fp-err", e.message);
+    }
   }
 }
 
@@ -3313,6 +3408,9 @@ function renderDiffTextHtml(diffText) {
 async function openCheckpointDiff(cpId) {
   const L = tr();
   activeDiffCpId = cpId;
+  setText("diff-title", L.diffTitle);
+  const restBtn = document.getElementById("diff-restore-btn");
+  if (restBtn) restBtn.hidden = false;
   setDlgErr("diff-err", "");
   setText("diff-sub", cpId);
   document.getElementById("diff-content").innerHTML = '<div style="color:var(--muted)">' + esc(L.diffLoading) + '</div>';
@@ -4524,6 +4622,16 @@ document.addEventListener("click", async (ev) => {
         initP = curTrust || ((latestData && !latestData.hub_only && latestData.workspace_root) || "");
       } else if (target === "skill-root") {
         initP = (document.getElementById("ws-skill-custom-input").value || "").trim();
+      } else if (target === "collab-repo") {
+        initP = (cwPrefs && cwPrefs.default_repo && cwPrefs.default_repo !== "_demo" ? cwPrefs.default_repo : "") ||
+          ((cwActiveBatch && !cwActiveBatch.is_demo && cwActiveBatch.repo_root) || "") ||
+          ((latestData && !latestData.hub_only && latestData.workspace_root) || "");
+      } else if (target === "collab-dlg-repo") {
+        const dlgSel = document.getElementById("cbd-repo-sel");
+        const curVal = dlgSel ? String(dlgSel.value || "").trim() : "";
+        initP = (curVal && curVal !== "_demo" && curVal !== "." ? curVal : "") ||
+          (cwPrefs && cwPrefs.default_repo && cwPrefs.default_repo !== "_demo" ? cwPrefs.default_repo : "") ||
+          ((latestData && !latestData.hub_only && latestData.workspace_root) || "");
       }
       await openFolderPicker(target, initP);
       return;
@@ -4664,7 +4772,9 @@ document.addEventListener("click", async (ev) => {
       const liteList = (latestData && latestData.token_budget && Array.isArray(latestData.token_budget.lite_disabled_toolsets))
         ? latestData.token_budget.lite_disabled_toolsets
         : ["collab", "memory", "procs", "checkpoints", "net", "office"];
-      const nextDisabled = preset === "lite" ? liteList : [];
+      const nextDisabled = preset === "lite"
+        ? liteList
+        : (preset === "collab_lite" ? liteList.filter(x => x !== "collab") : []);
       await apiPost("/_local/api/config", { disabled_toolsets: nextDisabled });
       await refresh(false);
       const tb2 = (latestData && latestData.token_budget) || {};
@@ -5100,6 +5210,9 @@ document.addEventListener("click", async (ev) => {
       showToast(L.toastHandoffCopied);
       return;
     }
+    if (await handleCollabWorkbenchAction(act, actEl, L)) {
+      return;
+    }
   } catch (e) {
     if (act === "complete-onboarding" || act === "start-hub-only") setDlgErr("ob-err", e.message);
     else showToast(t("toastErr", { msg: e.message }));
@@ -5439,9 +5552,10 @@ applyStaticLabels();
 syncAuthGateUI();
 syncVisibleView();
 syncMemorySubTabUI();
-if (!uiLocked) {
+  if (!uiLocked) {
   refresh(false);
   startUiEventStream();
+  loadCollabDag(false);
   if (currentView === "hub") {
     loadHubPresets(false);
   }
@@ -5459,3 +5573,1771 @@ setInterval(() => {
   if (uiLocked || document.hidden || document.querySelector("dialog[open]")) return;
   tickLeaseCountdowns();
 }, 2000);
+
+/* ==========================================================================
+   Multi-Agent Interactive DAG Collaboration Workbench Controller (v0.13.0)
+   ========================================================================== */
+const CW_NODE_W = 268;
+const CW_NODE_H = 116;
+const CW_COL_GAP = 98;
+const CW_ROW_GAP = 30;
+
+function applyCollabWorkbenchLabels(L) {
+  const C = L.cw || {};
+  setText("rail-connect-agents-lbl", C.connectAgentBtn || "Connect Agent");
+  setText("cw-title", (L.nav && L.nav.collab) || "Collab");
+  setText("cw-repo-bar-lbl", C.repoBarLbl || "Repo");
+  setText("cw-btn-browse-repo", C.browseRepoBtn || "Browse...");
+  setText("cbd-repo-browse", C.browseRepoBtn || "Browse...");
+  setText("cw-engine-bar-lbl", C.workerBarLbl || "Worker");
+  setText("cw-autochat-lbl", C.autoChatLbl || "Auto-run chat plans");
+  setText("cw-autojudge-lbl", C.autoJudgeLbl || "AI cross-review");
+  setText("cw-more-btn", C.moreMenuBtn || "More \u25BE");
+  setText("cw-btn-clear-merged", C.clearMergedBtn || "Clear merged tasks");
+  setText("cw-btn-show-guide", C.showGuideBtn || "Show quick usage tip");
+  setText("cw-howto-text", C.howToStripText || "How it works: Type a request above or tell Gemini Chat 'Send this edit to GemBridge Collab'. All edits run inside an isolated safe copy; review the green/red code diff on the right and click Merge when happy.");
+  setText("cw-btn-new-batch", C.newBatchBtn || "+ Multi-step");
+  setText("cw-btn-add-task", C.addNodeBtn || "+ Node");
+  setText("cw-btn-seed-demo", C.seedDemoBtn || "Demo");
+  setText("cw-btn-autorun-batch", C.autoRunReadyBtn || "Run ready");
+  setText("cw-btn-approve-all", C.approveAllBtn || "Approve pending");
+  setText("cw-tab-canvas", C.modeCanvas || "DAG");
+  setText("cw-tab-list", C.modeList || "Board");
+  setText("cw-btn-refresh", L.refreshNow || "Refresh");
+  setText("cw-btn-del-batch", C.deleteBatchBtn || "Delete");
+  const quickIn = document.getElementById("cw-quick-in");
+  if (quickIn) quickIn.placeholder = C.quickDispatchPh || "Type one sentence to run in an isolated Git copy (or dispatch from Gemini Chat)...";
+  setText("cw-quick-btn", C.quickDispatchBtn || "Run in background");
+  setText("cw-empty-title", C.emptyTitle || "Popup-Free Background Build & Merge Cockpit");
+  setText("cw-empty-desc", C.emptyDesc || "Brainstorm in Gemini Web or Alt+G and dispatch tasks here, or type a one-line instruction above.");
+  setText("cw-empty-browse-btn", C.emptyBrowseBtn || "Select Git repository folder");
+  setText("cw-empty-demo-btn", C.emptyDemoBtn || "Try sandbox demo");
+  setText("cw-btn-fit", C.hudFit || "Fit");
+  setText("cw-btn-grid", C.hudGrid || "Grid");
+  setText("cw-dr-q-lbl", C.waitingAnswerTitle || "Agent is waiting for your answer");
+  const ansIn = document.getElementById("cw-dr-answer-in");
+  if (ansIn) ansIn.placeholder = C.answerPh || "Type your decision to resume execution...";
+  setText("cw-dr-answer-btn", C.replyBtn || "Reply");
+  setText("cw-dr-rw-lbl", C.reworkNoteLbl || "Latest instruction:");
+  setText("cw-dr-deliv-lbl", C.deliverableLbl || "Code changes & verification");
+  setText("cw-dr-crit-lbl", C.criteriaLbl || "Acceptance checks");
+  setText("cw-dr-verify-lbl", C.verifyLbl || "Test / verification command");
+  setText("cw-dr-run-verify", C.runVerifyBtn || "Run test");
+  setText("cw-dr-diff-sub", C.diffSub || "Inline red/green diff from isolated Git worktree");
+  setText("cw-dr-view-diff", C.viewDiffBtn || "Full screen");
+  setText("cw-dr-goal-lbl", C.goalLbl || "Task goal");
+  setText("cw-dr-open-ho", C.openHandoffBtn || "Open logs folder");
+  setText("cw-dr-open-wt", C.openWorktreeBtn || "Open isolated folder");
+  setText("cw-dr-hist-lbl", C.historyLbl || "Task prompt & execution history");
+  setText("cad-title", C.cadTitle || "Connect Local Coding Agents");
+  setText("cad-sub", C.cadSub || "Local coding agents connect directly to 127.0.0.1 loopback MCP to claim queued DAG tasks and work inside isolated Git worktrees.");
+  setText("cad-close", L.done || "Done");
+  setText("cbd-title-lbl", C.batchTitleLbl || "Workflow title");
+  setText("cbd-repo-lbl", C.repoLbl || "Target Git repository");
+  setText("cbd-nodes-lbl", C.nodesBuilderLbl || "Task nodes & dependencies");
+  setText("cbd-tpl-btn", C.loadTplBtn || "Load 3-node pipeline template");
+  setText("cbd-add-row-btn", C.addRowBtn || "+ Add node row");
+  setText("cbd-autorun-lbl", C.autoRunOnCreateLbl || "Automatically spawn worker for ready root tasks after creation");
+  setText("cbd-cancel", L.cancel || "Cancel");
+  setText("crd-title", C.reworkDlgTitle || "Send back for rework");
+  setText("crd-sub", C.reworkDlgSub || "Increments the round counter and revises inside the isolated worktree.");
+  setText("crd-agent-lbl", C.assignedAgentLbl || "Assigned coding agent");
+  setText("crd-note-lbl", C.reworkInstrLbl || "Rework instructions");
+  setText("crd-cancel", L.cancel || "Cancel");
+  setText("crd-submit", C.reworkSubmitBtn || "Send back (R+1)");
+}
+
+function cwIsActivelyRunning(tk) {
+  const r = tk && tk.runner;
+  return !!(r && (r.status === "running" || r.status === "starting" || r.status === "verifying" || r.status === "reviewing"));
+}
+
+function cwEffectiveStatus(tk) {
+  if (!tk) return "queued";
+  if (cwIsActivelyRunning(tk)) return "running";
+  if (tk.status === "running") {
+    return (Number(tk.changed_count) > 0) ? "review" : "queued";
+  }
+  return tk.status || "queued";
+}
+
+function cwStatusLabel(st, tk) {
+  const C = (tr().cw && tr().cw.statuses) || {};
+  if (tk && cwIsActivelyRunning(tk)) {
+    const sec = (tk.runner && tk.runner.elapsed_sec) ? (" " + tk.runner.elapsed_sec + "s") : "";
+    return (C.running || "Editing") + sec;
+  }
+  if (tk && tk.status === "running" && !cwIsActivelyRunning(tk) && !(Number(tk.changed_count) > 0)) {
+    return C.paused_ready || C.queued || "Ready to start";
+  }
+  const map = {
+    pending_approval: C.pending_approval || "Needs approval",
+    blocked_dep: C.blocked_dep || "Waiting previous step",
+    queued: C.queued || "Ready to start",
+    running: C.running || "Editing",
+    waiting_input: C.waiting_input || "Waiting answer",
+    review: C.review || "Ready to merge",
+    failed: C.failed || "Needs attention",
+    accepted: C.accepted || "Merged"
+  };
+  return map[st] || st;
+}
+
+function cwAgentDisplayName(ag) {
+  const raw = String(ag || "").trim();
+  const s = raw.toLowerCase();
+  const C = tr().cw || {};
+  if (s === "chat-direct" || s === "any") return C.chatDirectShort || "Chat AI (Safe Copy)";
+  const hitRunner = cwRunners.find(r => String(r.engine || "").toLowerCase() === s);
+  if (hitRunner && hitRunner.label) return hitRunner.label;
+  if (s === "claude-code") return "Claude Code";
+  if (s === "codex") return "Codex CLI";
+  if (s === "gemini-cli") return "Gemini CLI";
+  if (s === "opencode") return "OpenCode";
+  if (s === "antigravity" || s === "agy") return "Antigravity CLI (agy)";
+  if (s === "cursor") return "Cursor";
+  return raw || "Worker";
+}
+
+function populateCwEngineSelect(selEl, preferredEngine) {
+  if (!selEl) return;
+  const C = tr().cw || {};
+  const installed = cwRunners.filter(r => r.installed).map(r => ({
+    engine: r.engine,
+    text: cwFormatRunnerOptionLabel(r)
+  }));
+  installed.push({
+    engine: "chat-direct",
+    text: C.chatDirectWorkerOpt || "Chat AI / Other Connected Window (No local CLI needed)"
+  });
+  selEl.disabled = false;
+  const pref = String(preferredEngine || (cwPrefs && cwPrefs.default_engine) || "").trim().toLowerCase();
+  const chosen = installed.some(r => String(r.engine).toLowerCase() === pref) ? pref : installed[0].engine;
+  selEl.innerHTML = installed.map(r =>
+    '<option value="' + esc(r.engine) + '"' + (String(r.engine).toLowerCase() === chosen ? ' selected' : '') + '>' +
+      esc(r.text) +
+    '</option>'
+  ).join("");
+}
+
+function cwFormatRunnerOptionLabel(r) {
+  const lbl = r.label || r.engine;
+  if (r.quota_tag && !String(lbl).includes(r.quota_tag)) {
+    return lbl + " [" + r.quota_tag + "]";
+  }
+  return lbl;
+}
+
+function populateCwRepoSelect(selEl, activeRepo) {
+  if (!selEl) return;
+  const C = tr().cw || {};
+  const opts = [];
+  const targetVal = String(activeRepo || (cwPrefs && cwPrefs.default_repo) || "").trim();
+  let matched = false;
+  cwRepos.forEach(r => {
+    const val = r.repo_root || r.repo_path;
+    const isSel = targetVal && (val.toLowerCase() === targetVal.toLowerCase() || String(r.repo_path).toLowerCase() === targetVal.toLowerCase());
+    if (isSel) matched = true;
+    opts.push(
+      '<option value="' + esc(val) + '"' + (isSel ? ' selected' : '') + '>' +
+        esc(r.label) + ' (' + esc(r.branch) + ')' +
+      '</option>'
+    );
+  });
+  if (targetVal && targetVal !== "_demo" && targetVal !== "." && !matched) {
+    const baseName = targetVal.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || targetVal;
+    opts.unshift('<option value="' + esc(targetVal) + '" selected>' + esc(baseName) + '</option>');
+    matched = true;
+  }
+  opts.push(
+    '<option value="_demo"' + (targetVal === "_demo" ? ' selected' : '') + '>' +
+      esc(C.sandboxRepoOpt || "Sandbox Demo Repo (_demo)") +
+    '</option>'
+  );
+  selEl.innerHTML = opts.join("");
+}
+
+async function saveCwCockpitPrefs(partial) {
+  try {
+    const res = await apiPost("/_local/api/collab/dag/batch", {
+      mode: "save_prefs",
+      ...partial
+    });
+    if (res.prefs) cwPrefs = res.prefs;
+    if (Array.isArray(res.repos)) cwRepos = res.repos;
+    lastSig.cwCanvas = "";
+    renderCollabWorkbench();
+    return res;
+  } catch (e) {
+    showToast(t("toastErr", { msg: e.message }));
+    return null;
+  }
+}
+
+function ensureCollabDagLoaded() {
+  if (!cwLoaded || cwStale) {
+    loadCollabDag(false);
+  } else {
+    renderCollabWorkbench();
+  }
+}
+
+async function loadCollabDag(showToastErr, explicitBatchId) {
+  if (cwLoading && !explicitBatchId) return;
+  cwLoading = true;
+  try {
+    const bid = explicitBatchId !== undefined
+      ? explicitBatchId
+      : (cwActiveBatch ? cwActiveBatch.batch_id : "");
+    const qs = bid ? ("?batch_id=" + encodeURIComponent(bid)) : "";
+    const r = await fetch("/_local/api/collab/dag" + qs, { cache: "no-store", credentials: "same-origin" });
+    if (r.status === 401) {
+      enterUiLoginGate(true);
+      return;
+    }
+    const data = await r.json();
+    if (!r.ok || data.ok === false) {
+      throw new Error(resolveApiError(data, r.status));
+    }
+    const prevBid = cwActiveBatch ? cwActiveBatch.batch_id : "";
+    cwBatches = Array.isArray(data.batches) ? data.batches : [];
+    cwActiveBatch = data.active_batch || null;
+    cwTasks = Array.isArray(data.tasks) ? data.tasks : [];
+    cwAllTasks = Array.isArray(data.all_tasks) && data.all_tasks.length ? data.all_tasks : cwTasks;
+    cwRepos = Array.isArray(data.repos) ? data.repos : [];
+    cwAgents = Array.isArray(data.agents) ? data.agents : [];
+    cwRunners = Array.isArray(data.runners) ? data.runners : [];
+    cwJudgingTasks = Array.isArray(data.judging_tasks) ? data.judging_tasks : [];
+    cwCollabToolsetEnabled = data.collab_toolset_enabled !== false;
+    if (data.prefs && typeof data.prefs === "object") {
+      cwPrefs = data.prefs;
+    }
+    cwLoaded = true;
+    cwStale = false;
+    renderRailAgentChips();
+
+    const curBid = cwActiveBatch ? cwActiveBatch.batch_id : "";
+    if (curBid !== prevBid) {
+      cwNeedsInitialFit = true;
+    }
+    const poolTasks = cwMode === "list" ? cwAllTasks : cwTasks;
+    if (cwSelectedTaskId && !poolTasks.some(t => t.task_id === cwSelectedTaskId)) {
+      cwSelectedTaskId = "";
+      cwSelectedDetail = null;
+    }
+    if (!cwSelectedTaskId && poolTasks.length) {
+      const autoPick = poolTasks.find(t => cwEffectiveStatus(t) === "review" || cwIsActivelyRunning(t) || t.status === "waiting_input" || t.status === "failed") || poolTasks[0];
+      if (autoPick) cwSelectedTaskId = autoPick.task_id;
+    }
+    lastSig.cwCanvas = "";
+    renderCollabWorkbench();
+    if (cwSelectedTaskId) {
+      await loadCollabTaskDetail(cwSelectedTaskId, false);
+    }
+  } catch (e) {
+    if (showToastErr) showToast(t("toastErr", { msg: e.message }));
+  } finally {
+    cwLoading = false;
+  }
+}
+
+async function loadCollabTaskDetail(taskId, refreshEv) {
+  if (!taskId) return;
+  try {
+    const qs = refreshEv ? "?refresh=1" : "";
+    const r = await fetch("/_local/api/collab/dag/tasks/" + encodeURIComponent(taskId) + qs, {
+      cache: "no-store",
+      credentials: "same-origin"
+    });
+    if (r.status === 401) {
+      enterUiLoginGate(true);
+      return;
+    }
+    const data = await r.json();
+    if (!r.ok || data.ok === false) {
+      throw new Error(resolveApiError(data, r.status));
+    }
+    if (data.task && data.task.task_id === cwSelectedTaskId) {
+      cwSelectedDetail = data.task;
+      lastSig.cwDrawer = "";
+      renderCollabDrawer();
+    }
+  } catch (e) {
+    showToast(t("toastErr", { msg: e.message }));
+  }
+}
+
+function renderRailAgentChips() {
+  const wrap = document.getElementById("rail-agent-chips");
+  if (!wrap) return;
+  const detected = cwAgents.filter(a => a.detected && a.role === "worker");
+  if (!detected.length) {
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.innerHTML = detected.slice(0, 3).map(a => {
+    const cls = a.id === "antigravity" ? "is-ag" : (a.id === "claude-code" ? "is-cc" : (a.id === "codex" ? "is-cdx" : ""));
+    return '<span class="agent-mini-dot ' + cls + '">' + esc(a.short || a.name.slice(0, 3)) + '</span>';
+  }).join("");
+}
+
+function computeCwNodePositions(tasks) {
+  const byCol = new Map();
+  tasks.forEach(tk => {
+    const c = Number(tk.topo_col) || 0;
+    if (!byCol.has(c)) byCol.set(c, []);
+    byCol.get(c).push(tk);
+  });
+  let maxRows = 1;
+  byCol.forEach(arr => { if (arr.length > maxRows) maxRows = arr.length; });
+  const totalMaxH = maxRows * CW_NODE_H + Math.max(0, maxRows - 1) * CW_ROW_GAP;
+
+  const pos = new Map();
+  byCol.forEach((arr, colIdx) => {
+    const colH = arr.length * CW_NODE_H + Math.max(0, arr.length - 1) * CW_ROW_GAP;
+    const offsetY = 42 + Math.max(0, Math.round((totalMaxH - colH) / 2));
+    const x = 44 + colIdx * (CW_NODE_W + CW_COL_GAP);
+    arr.forEach((tk, rowIdx) => {
+      pos.set(tk.task_id, {
+        x,
+        y: offsetY + rowIdx * (CW_NODE_H + CW_ROW_GAP)
+      });
+    });
+  });
+  return { pos, maxCols: byCol.size || 1, totalH: totalMaxH + 96 };
+}
+
+function applyCwPlaneTransform() {
+  const plane = document.getElementById("cw-plane");
+  if (plane) {
+    plane.style.transform = "translate(" + Math.round(cwPanX) + "px," + Math.round(cwPanY) + "px) scale(" + cwZoom.toFixed(3) + ")";
+  }
+  setText("cw-zoom-lbl", Math.round(cwZoom * 100) + "%");
+}
+
+function fitCollabCanvas() {
+  if (!cwTasks.length) {
+    cwPanX = 36;
+    cwPanY = 36;
+    cwZoom = 1.0;
+    applyCwPlaneTransform();
+    return;
+  }
+  const vp = document.getElementById("cw-viewport");
+  const rect = (vp && typeof vp.getBoundingClientRect === "function")
+    ? vp.getBoundingClientRect()
+    : { width: 880, height: 560 };
+  const vpW = Math.max(320, rect.width || 880);
+  const vpH = Math.max(260, rect.height || 560);
+  const { pos } = computeCwNodePositions(cwTasks);
+  let maxX = CW_NODE_W + 80;
+  let maxY = CW_NODE_H + 80;
+  pos.forEach(p => {
+    if (p.x + CW_NODE_W + 44 > maxX) maxX = p.x + CW_NODE_W + 44;
+    if (p.y + CW_NODE_H + 44 > maxY) maxY = p.y + CW_NODE_H + 44;
+  });
+  const scale = Math.min(1.15, Math.max(0.55, Math.min((vpW - 40) / maxX, (vpH - 40) / maxY)));
+  cwZoom = scale;
+  cwPanX = Math.max(20, Math.round((vpW - maxX * scale) / 2));
+  cwPanY = Math.max(20, Math.round((vpH - maxY * scale) / 2));
+  applyCwPlaneTransform();
+}
+
+function renderCollabWorkbench() {
+  const L = tr();
+  const C = L.cw || {};
+  const sel = document.getElementById("cw-batch-select");
+  const addBtn = document.getElementById("cw-btn-add-task");
+  const delBtn = document.getElementById("cw-btn-del-batch");
+  const appBtn = document.getElementById("cw-btn-approve-all");
+  const metaTag = document.getElementById("cw-batch-meta");
+  const emptyOverlay = document.getElementById("cw-empty-overlay");
+  const vp = document.getElementById("cw-viewport");
+  const feedCol = document.getElementById("cw-feed-col");
+  const listView = document.getElementById("cw-list-view");
+  const howtoEl = document.getElementById("cw-howto-strip");
+
+  if (!sel || !vp || !listView) return;
+  if (howtoEl) howtoEl.hidden = !!cwGuideDismissed;
+  const tsWarnEl = document.getElementById("cw-toolset-warn");
+  if (tsWarnEl) {
+    const disabledArr = Array.isArray(latestData && latestData.disabled_toolsets) ? latestData.disabled_toolsets : [];
+    const isCollabBlocked = !cwCollabToolsetEnabled || disabledArr.includes("collab");
+    tsWarnEl.hidden = !isCollabBlocked;
+    setText("cw-toolset-warn-txt", C.toolsetWarnTxt || "Chat dispatch tool (collab_board) is hidden by Solo Lite quota mode, so remote chat agents cannot send tasks here.");
+    setText("cw-btn-enable-toolset", C.toolsetEnableBtn || "Enable collab_board for chat");
+  }
+
+  populateCwRepoSelect(document.getElementById("cw-repo-select"), cwPrefs && cwPrefs.default_repo);
+  populateCwEngineSelect(document.getElementById("cw-default-engine"), cwPrefs && cwPrefs.default_engine);
+  const autoChatSw = document.getElementById("cw-autochat-switch");
+  if (autoChatSw) {
+    autoChatSw.setAttribute("aria-checked", String(!!(cwPrefs && cwPrefs.auto_execute_chat)));
+  }
+  const autoJudgeSw = document.getElementById("cw-autojudge-switch");
+  if (autoJudgeSw) {
+    autoJudgeSw.setAttribute("aria-checked", String(!!(cwPrefs && cwPrefs.auto_ai_review)));
+  }
+
+  const unifiedPool = cwAllTasks.length ? cwAllTasks : cwTasks;
+  if (!cwBatches.length || !unifiedPool.length) {
+    sel.innerHTML = '<option value="">' + esc(C.noWorkflowOpt || "No tasks yet") + '</option>';
+    sel.disabled = true;
+    sel.hidden = true;
+    if (addBtn) addBtn.hidden = true;
+    if (delBtn) delBtn.hidden = true;
+    if (appBtn) appBtn.hidden = true;
+    const autoBatchBtn0 = document.getElementById("cw-btn-autorun-batch");
+    if (autoBatchBtn0) autoBatchBtn0.hidden = true;
+    if (metaTag) metaTag.hidden = true;
+    vp.hidden = true;
+    if (feedCol) feedCol.hidden = true;
+    listView.hidden = true;
+    if (emptyOverlay) emptyOverlay.hidden = false;
+    document.getElementById("cw-nodes-layer").innerHTML = "";
+    document.getElementById("cw-edges-svg").innerHTML = "";
+    listView.innerHTML = "";
+    document.getElementById("cw-drawer").hidden = true;
+    return;
+  }
+
+  sel.disabled = false;
+  sel.hidden = cwMode !== "canvas";
+  sel.innerHTML = cwBatches.map(b =>
+    '<option value="' + esc(b.batch_id) + '"' + ((cwActiveBatch && cwActiveBatch.batch_id === b.batch_id) ? ' selected' : '') + '>' +
+      esc(b.title) + ' (' + esc(b.accepted_tasks) + '/' + esc(b.total_tasks) + ')' +
+    '</option>'
+  ).join("");
+
+  const activeItems = unifiedPool.filter(tk => tk.status !== "accepted");
+  const mergedItems = unifiedPool.filter(tk => tk.status === "accepted");
+  let filteredList = unifiedPool;
+  if (cwFilter === "active") {
+    filteredList = activeItems.length ? activeItems : unifiedPool;
+  } else if (cwFilter === "merged") {
+    filteredList = mergedItems;
+  }
+
+  const fltAct = document.getElementById("cw-flt-active");
+  const fltAll = document.getElementById("cw-flt-all");
+  const fltMrg = document.getElementById("cw-flt-merged");
+  if (fltAct) {
+    fltAct.setAttribute("aria-pressed", String(cwFilter === "active"));
+    fltAct.textContent = (C.filterActiveLbl || "Active") + " (" + activeItems.length + ")";
+  }
+  if (fltAll) {
+    fltAll.setAttribute("aria-pressed", String(cwFilter === "all"));
+    fltAll.textContent = (C.filterAllLbl || "All") + " (" + unifiedPool.length + ")";
+  }
+  if (fltMrg) {
+    fltMrg.setAttribute("aria-pressed", String(cwFilter === "merged"));
+    fltMrg.textContent = (C.filterMergedLbl || "Merged") + " (" + mergedItems.length + ")";
+  }
+
+  if (emptyOverlay) emptyOverlay.hidden = true;
+  if (addBtn) addBtn.hidden = !cwActiveBatch;
+  if (delBtn) delBtn.hidden = !cwActiveBatch;
+  const scopeTasks = cwMode === "canvas" ? cwTasks : unifiedPool;
+  const pendingCnt = scopeTasks.filter(tk => tk.status === "pending_approval").length;
+  const readyCnt = scopeTasks.filter(tk => (tk.status === "queued" || tk.status === "pending_approval") && !cwIsActivelyRunning(tk)).length;
+  const hasInstalledCli = cwRunners.some(r => r.installed);
+  const autoBatchBtn = document.getElementById("cw-btn-autorun-batch");
+  if (autoBatchBtn) {
+    autoBatchBtn.hidden = !(hasInstalledCli && readyCnt > 0);
+    autoBatchBtn.textContent = (C.autoRunReadyBtn || "Start waiting") + " (" + readyCnt + ")";
+  }
+  if (appBtn) {
+    appBtn.hidden = pendingCnt === 0;
+    appBtn.textContent = (C.approveAllBtn || "Approve") + " (" + pendingCnt + ")";
+  }
+  if (metaTag) metaTag.hidden = true;
+
+  const tabCanvas = document.getElementById("cw-tab-canvas");
+  const tabList = document.getElementById("cw-tab-list");
+  if (tabCanvas) tabCanvas.setAttribute("aria-pressed", String(cwMode === "canvas"));
+  if (tabList) tabList.setAttribute("aria-pressed", String(cwMode === "list"));
+  vp.hidden = cwMode !== "canvas";
+  if (feedCol) feedCol.hidden = cwMode !== "list";
+  listView.hidden = cwMode !== "list";
+  vp.setAttribute("data-grid", cwGridOn ? "on" : "off");
+  const gridBtn = document.getElementById("cw-btn-grid");
+  if (gridBtn) gridBtn.setAttribute("aria-pressed", String(cwGridOn));
+
+  const sig = currentLang + "|" + cwMode + "|" + cwFilter + "|" + cwSelectedTaskId + "|" + JSON.stringify(cwTasks) + "|" + JSON.stringify(unifiedPool);
+  if (sig === lastSig.cwCanvas) {
+    renderCollabDrawer();
+    return;
+  }
+  lastSig.cwCanvas = sig;
+
+  const { pos, maxCols, totalH } = computeCwNodePositions(cwTasks);
+  const byId = new Map(cwTasks.map(tk => [tk.task_id, tk]));
+  const svgW = maxCols * (CW_NODE_W + CW_COL_GAP) + 120;
+  const svgEl = document.getElementById("cw-edges-svg");
+  svgEl.setAttribute("width", String(svgW));
+  svgEl.setAttribute("height", String(totalH));
+
+  const edgePaths = [];
+  cwTasks.forEach(tk => {
+    const dst = pos.get(tk.task_id);
+    if (!dst || !Array.isArray(tk.depends_on)) return;
+    tk.depends_on.forEach(depId => {
+      const src = pos.get(depId);
+      const upTask = byId.get(depId);
+      if (!src || !upTask) return;
+      const x1 = src.x + CW_NODE_W;
+      const y1 = src.y + Math.round(CW_NODE_H / 2);
+      const x2 = dst.x;
+      const y2 = dst.y + Math.round(CW_NODE_H / 2);
+      const dx = Math.max(44, Math.round((x2 - x1) * 0.52));
+      let edgeCls = "cw-edge";
+      if (upTask.status === "accepted") edgeCls += " is-done";
+      else if (upTask.status === "failed") edgeCls += " is-failed";
+      else if (tk.status === "blocked_dep") edgeCls += " is-gated";
+      edgePaths.push(
+        '<path class="' + edgeCls + '" d="M ' + x1 + ' ' + y1 +
+        ' C ' + (x1 + dx) + ' ' + y1 + ', ' + (x2 - dx) + ' ' + y2 + ', ' + x2 + ' ' + y2 + '"/>'
+      );
+    });
+  });
+  svgEl.innerHTML = edgePaths.join("");
+
+  const nodesLayer = document.getElementById("cw-nodes-layer");
+  nodesLayer.innerHTML = cwTasks.map(tk => {
+    const p = pos.get(tk.task_id) || { x: 40, y: 40 };
+    const isSel = tk.task_id === cwSelectedTaskId;
+    const effSt = cwEffectiveStatus(tk);
+    const agCls = "ag-" + String(tk.assigned_agent || "").toLowerCase();
+    const activeRun = cwIsActivelyRunning(tk) ? tk.runner : null;
+    return '<article class="cw-node st-' + esc(effSt) + (isSel ? ' is-selected' : '') + '"' +
+      ' data-action="cw-select-task" data-task-id="' + esc(tk.task_id) + '" data-batch-id="' + esc(tk.batch_id) + '"' +
+      ' style="left:' + p.x + 'px;top:' + p.y + 'px">' +
+      '<div class="cw-node-head">' +
+        '<div class="cw-node-title">' + esc(tk.title) + '</div>' +
+        '<span class="cw-st-pill st-' + esc(effSt) + '">' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
+      '</div>' +
+      '<div class="cw-node-lineage">' +
+        '<span class="cw-ag-tag ' + esc(agCls) + '">' + esc(cwAgentDisplayName(tk.claimed_by || tk.assigned_agent)) + '</span>' +
+      '</div>' +
+      '<div class="cw-node-foot">' +
+        (activeRun ? ('<span class="cw-foot-chip is-live-run">' + esc(activeRun.elapsed_sec || 0) + 's</span>') : '') +
+        (tk.changed_count > 0 ? ('<span class="cw-foot-chip">' + esc(tk.changed_count) + ' ' + esc(C.filesUnit || "files") + '</span>') : '') +
+      '</div>' +
+    '</article>';
+  }).join("");
+
+  listView.innerHTML = filteredList.length ? filteredList.map(tk => {
+    const isSel = tk.task_id === cwSelectedTaskId;
+    const effSt = cwEffectiveStatus(tk);
+    const repoBase = tk.is_demo ? (C.demoRepoShort || "Sandbox") : (tk.repo_root ? (String(tk.repo_root).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "") : "");
+    const aiRev = tk.evidence && tk.evidence.ai_review;
+    const previewTxt = ((aiRev && aiRev.headline) || tk.summary || tk.goal || "").trim();
+    const showPreview = previewTxt && previewTxt !== tk.title;
+    const multiStepBadge = (Number(tk.batch_total) > 1 && tk.batch_title) ? tk.batch_title : "";
+    let judgeChip = "";
+    if (aiRev && aiRev.verdict) {
+      const vCls = aiRev.verdict === "safe" ? "is-judge-safe" : (aiRev.verdict === "reject" ? "is-judge-reject" : "is-judge-caution");
+      const vTxt = aiRev.verdict === "safe"
+        ? (C.judgePillSafe || "AI Judge: Safe to merge")
+        : (aiRev.verdict === "reject" ? (C.judgePillReject || "AI Judge: Do not merge") : (C.judgePillCaution || "AI Judge: Minor tweak suggested"));
+      judgeChip = '<span class="cw-foot-chip ' + vCls + '">' + esc(vTxt) + '</span>';
+    }
+    return '<div class="cw-list-row' + (isSel ? ' is-selected' : '') + '" data-action="cw-select-task" data-task-id="' + esc(tk.task_id) + '" data-batch-id="' + esc(tk.batch_id) + '">' +
+      '<div class="cw-list-main">' +
+        '<div class="cw-list-title">' + esc(tk.title) + '</div>' +
+        '<div class="cw-list-sub">' +
+          judgeChip +
+          (repoBase ? ('<span class="cw-foot-chip mono">' + esc(repoBase) + '</span>') : '') +
+          '<span>' + esc(cwAgentDisplayName(tk.claimed_by || tk.assigned_agent)) + '</span>' +
+          (multiStepBadge ? ('<span class="cw-foot-chip">' + esc(multiStepBadge) + '</span>') : '') +
+        '</div>' +
+        (showPreview ? ('<div class="cw-list-preview">' + esc(previewTxt) + '</div>') : '') +
+      '</div>' +
+      '<div class="cw-list-right">' +
+        '<span class="cw-st-pill st-' + esc(effSt) + '">' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
+      '</div>' +
+    '</div>';
+  }).join("") : '<div class="cw-dr-lineage">' + esc(C.noFilteredTasks || "No tasks in this filter.") + '</div>';
+
+  renderCollabDrawer();
+  if (cwNeedsInitialFit && cwMode === "canvas" && currentView === "collab") {
+    const vpRect = typeof vp.getBoundingClientRect === "function" ? vp.getBoundingClientRect() : { width: 880 };
+    if ((vpRect.width || 0) > 120) {
+      cwNeedsInitialFit = false;
+      fitCollabCanvas();
+    } else {
+      applyCwPlaneTransform();
+    }
+  } else {
+    applyCwPlaneTransform();
+  }
+}
+
+function renderCollabDrawer() {
+  const drawer = document.getElementById("cw-drawer");
+  if (!drawer) return;
+  const wasHidden = drawer.hidden;
+  const tk = cwSelectedDetail || cwAllTasks.find(x => x.task_id === cwSelectedTaskId) || cwTasks.find(x => x.task_id === cwSelectedTaskId);
+  if (!cwSelectedTaskId || !tk) {
+    drawer.hidden = true;
+    if (!wasHidden && cwMode === "canvas" && currentView === "collab") {
+      fitCollabCanvas();
+    }
+    return;
+  }
+  drawer.hidden = false;
+  if (wasHidden && cwMode === "canvas" && currentView === "collab" && !cwNeedsInitialFit) {
+    fitCollabCanvas();
+  }
+  const L = tr();
+  const C = L.cw || {};
+  const sig = currentLang + "|" + JSON.stringify(tk);
+  if (sig === lastSig.cwDrawer) return;
+  lastSig.cwDrawer = sig;
+
+  const effSt = cwEffectiveStatus(tk);
+  const rawBaseDr = tk.repo_root ? (String(tk.repo_root).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "") : "";
+  const repoBaseDr = (tk.is_demo || rawBaseDr === "_demo_repo") ? (C.demoRepoShort || "Sandbox") : rawBaseDr;
+  document.getElementById("cw-dr-badges").innerHTML =
+    '<span class="cw-st-pill st-' + esc(effSt) + '">' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
+    (repoBaseDr ? ('<span class="cw-foot-chip mono">' + esc(repoBaseDr) + '</span>') : '') +
+    (tk.status !== "accepted" ? ('<span class="cw-foot-chip">' + esc(C.safeCopyBadge || "Safe isolated copy") + '</span>') : '');
+
+  setText("cw-dr-title", tk.title);
+  const safetyLine = tk.status === "accepted"
+    ? (C.mergedSafeNote || "Merged into your project.")
+    : (C.unmergedSafeNote || "Isolated safe copy: your main project files stay untouched until you click Merge.");
+  setText("cw-dr-lineage", cwAgentDisplayName(tk.claimed_by || tk.assigned_agent) + " · " + safetyLine);
+
+  const qBox = document.getElementById("cw-dr-question-box");
+  if (qBox) {
+    qBox.hidden = tk.status !== "waiting_input" || !tk.question;
+    setText("cw-dr-q-text", tk.question || "");
+  }
+
+  const rwBox = document.getElementById("cw-dr-rework-box");
+  if (rwBox) {
+    rwBox.hidden = !tk.review_note;
+    setText("cw-dr-rw-text", tk.review_note || "");
+  }
+
+  const runBox = document.getElementById("cw-dr-runner-box");
+  const rSnap = tk.runner || null;
+  const isActivelyRunning = !!(rSnap && (rSnap.status === "running" || rSnap.status === "starting" || rSnap.status === "verifying"));
+  if (runBox) {
+    runBox.hidden = !rSnap;
+    if (rSnap) {
+      if (isActivelyRunning) {
+        runBox.open = true;
+      } else if (tk.status === "review" || tk.status === "accepted") {
+        runBox.open = false;
+      }
+      const rDot = document.getElementById("cw-dr-runner-dot");
+      if (rDot) rDot.className = "dot " + (isActivelyRunning ? "ok" : (rSnap.status === "succeeded" ? "ok" : "warn"));
+      setText("cw-dr-runner-lbl", rSnap.engine_label || cwAgentDisplayName(rSnap.engine));
+      setText(
+        "cw-dr-runner-stat",
+        rSnap.status + (rSnap.pid ? (" · PID " + rSnap.pid) : "") + " · " + (rSnap.elapsed_sec || 0) + "s"
+      );
+      const stopBtn = document.getElementById("cw-dr-stop-runner");
+      if (stopBtn) {
+        stopBtn.hidden = !isActivelyRunning;
+        stopBtn.textContent = L.procStop || "Stop";
+      }
+      const rOut = document.getElementById("cw-dr-runner-out");
+      if (rOut) {
+        rOut.textContent = rSnap.output || rSnap.error || "...";
+        try { rOut.scrollTop = rOut.scrollHeight; } catch (e) {}
+      }
+    }
+  }
+
+  const shaParts = [];
+  if (tk.worktree_branch) shaParts.push(tk.worktree_branch);
+  if (tk.short_base && (tk.short_head || tk.short_merged)) {
+    shaParts.push(tk.short_base + " -> " + (tk.short_merged || tk.short_head));
+  }
+  setText("cw-dr-sha", shaParts.join(" · "));
+  setText("cw-dr-summary", tk.summary || (isActivelyRunning ? (C.runningSummaryHint || "Worker is editing and verifying inside the isolated Git worktree...") : (C.noSummaryYet || "Waiting for code changes in isolated worktree.")));
+
+  const crits = Array.isArray(tk.criteria) ? tk.criteria : [];
+  const critSec = document.getElementById("cw-dr-crit-sec");
+  if (critSec) {
+    critSec.hidden = crits.length === 0;
+    document.getElementById("cw-dr-crit-list").innerHTML = crits.map(c =>
+      '<div class="cw-crit-row">' +
+        '<span class="cw-crit-ok">' + (c.passed ? "✓" : "○") + '</span>' +
+        '<span>' + esc(c.text || "") + '</span>' +
+      '</div>'
+    ).join("");
+  }
+
+  const vIn = document.getElementById("cw-dr-verify-in");
+  if (vIn && document.activeElement !== vIn) vIn.value = tk.verify_cmd || "";
+  const vPill = document.getElementById("cw-dr-verify-pill");
+  const vSec = document.getElementById("cw-dr-verify-sec");
+  if (vPill) {
+    if (tk.verify_exit_code === null || tk.verify_exit_code === undefined) {
+      vPill.hidden = true;
+    } else {
+      vPill.hidden = false;
+      const okRc = Number(tk.verify_exit_code) === 0;
+      vPill.className = "pill mono " + (okRc ? "ok" : "danger");
+      vPill.textContent = "exit " + tk.verify_exit_code;
+      if (vSec && !okRc) vSec.open = true;
+    }
+  }
+  const vOut = document.getElementById("cw-dr-verify-out");
+  if (vOut) {
+    vOut.hidden = !tk.verify_output;
+    vOut.textContent = tk.verify_output || "";
+  }
+
+  const ev = tk.evidence || {};
+  const changed = Array.isArray(ev.changed_files) ? ev.changed_files : [];
+  const totAdd = Number(ev.total_additions) || 0;
+  const totDel = Number(ev.total_deletions) || 0;
+  const installedForJudge = cwRunners.filter(r => r.installed);
+  const coderLow = String(tk.claimed_by || tk.assigned_agent || "").toLowerCase();
+
+  // Render Hero Independent AI Cross-Review Card (Zero-Code-Reading Acceptance!)
+  const judgeCard = document.getElementById("cw-dr-judge-card");
+  if (judgeCard) {
+    const aiRev = ev.ai_review || null;
+    const isJudgingNow = (cwJudgingTaskId === tk.task_id) || cwJudgingTasks.includes(tk.task_id) || !!(rSnap && rSnap.status === "reviewing");
+    if (!changed.length && !aiRev && !isJudgingNow) {
+      judgeCard.hidden = true;
+      judgeCard.innerHTML = "";
+    } else {
+      judgeCard.hidden = false;
+      const buildJudgeSelect = () => {
+        if (!installedForJudge.length) return "";
+        const defPeer = installedForJudge.find(r => !r.engine.endsWith("-auto") && String(r.engine).toLowerCase() !== coderLow) ||
+          installedForJudge.find(r => String(r.engine).toLowerCase() !== coderLow) ||
+          installedForJudge[0];
+        const chosenJ = (cwPrefs && cwPrefs.default_reviewer && installedForJudge.some(r => r.engine === cwPrefs.default_reviewer))
+          ? cwPrefs.default_reviewer
+          : defPeer.engine;
+        return '<select class="select cw-eng-sel" id="cw-dr-judge-sel">' +
+          installedForJudge.map(r =>
+            '<option value="' + esc(r.engine) + '"' + (r.engine === chosenJ ? ' selected' : '') + '>' +
+              esc(r.label) + (String(r.engine).toLowerCase() !== coderLow ? (" (" + (C.independentPeerTag || "cross-check") + ")") : "") +
+            '</option>'
+          ).join("") +
+        '</select>';
+      };
+
+      if (isJudgingNow) {
+        judgeCard.className = "cw-judge-card";
+        judgeCard.innerHTML =
+          '<div class="cw-judge-top">' +
+            '<span class="cw-judge-verdict-pill">' + esc(C.judgeRunningTitle || "Independent AI Judge is auditing code changes...") + '</span>' +
+          '</div>' +
+          '<p class="cw-ev-summary">' + esc(C.judgeRunningDesc || "Checking whether your goal was met and scanning for hidden bugs or unintended deletions so you do not need to read raw code.") + '</p>';
+      } else if (aiRev) {
+        const v = aiRev.verdict === "safe" ? "safe" : (aiRev.verdict === "reject" ? "reject" : "caution");
+        judgeCard.className = "cw-judge-card is-" + v;
+        const vLabel = v === "safe"
+          ? (C.judgeVerdictSafe || "✓ Safe to merge")
+          : (v === "reject" ? (C.judgeVerdictReject || "✕ Not recommended to merge") : (C.judgeVerdictCaution || "! Minor issue found, tweak suggested"));
+        const wcList = Array.isArray(aiRev.what_changed) ? aiRev.what_changed : [];
+        const rkList = Array.isArray(aiRev.risks) ? aiRev.risks : [];
+        const bullets = wcList.concat(rkList);
+        const fixPrompt = String(aiRev.fix_prompt || "").trim();
+        judgeCard.innerHTML =
+          '<div class="cw-judge-top">' +
+            '<div class="cw-judge-badges">' +
+              '<span class="cw-judge-verdict-pill is-' + v + '">' + esc(vLabel) + '</span>' +
+              '<span class="cw-foot-chip">' + esc((C.judgeByPrefix || "Judge: ") + (aiRev.reviewer_label || aiRev.reviewer || "AI")) + '</span>' +
+              (aiRev.cross_checked ? ('<span class="cw-foot-chip">' + esc(C.crossCheckedBadge || "Cross-checked") + '</span>') : '') +
+            '</div>' +
+            (installedForJudge.length ? ('<button type="button" class="btn btn-ghost btn-xs" data-action="cw-run-judge">' + esc(C.reJudgeBtn || "Re-check") + '</button>') : '') +
+          '</div>' +
+          '<p class="cw-judge-headline">' + esc(aiRev.headline || "") + '</p>' +
+          (bullets.length ? ('<ul class="cw-judge-bullets">' + bullets.map(b => '<li>' + esc(b) + '</li>').join("") + '</ul>') : '') +
+          ((fixPrompt && tk.status !== "accepted" && installedForJudge.length)
+            ? ('<div class="cw-judge-fix-box">' +
+                '<span class="cw-judge-fix-text"><strong>' + esc(C.judgeSuggestPrefix || "Suggested fix: ") + '</strong>' + esc(fixPrompt) + '</span>' +
+                '<button type="button" class="btn btn-primary btn-xs" data-action="cw-apply-judge-fix">' + esc(C.applyJudgeFixBtn || "Auto-fix this now") + '</button>' +
+              '</div>')
+            : '');
+      } else {
+        judgeCard.className = "cw-judge-card";
+        judgeCard.innerHTML =
+          '<div class="cw-judge-top">' +
+            '<strong>' + esc(C.judgeIdleTitle || "No need to read code: let another independent AI audit it") + '</strong>' +
+          '</div>' +
+          '<p class="cw-ev-summary">' + esc(C.judgeIdleDesc || "Picks a different AI from the coder to check for bugs, missing details, or unsafe edits, and gives you a plain-language verdict.") + '</p>' +
+          (installedForJudge.length
+            ? ('<div class="cw-judge-bar">' +
+                buildJudgeSelect() +
+                '<button type="button" class="btn btn-primary btn-xs" data-action="cw-run-judge">' + esc(C.runJudgeBtn || "Ask AI Judge to review") + '</button>' +
+              '</div>')
+            : '');
+      }
+    }
+  }
+
+  const codeAcc = document.getElementById("cw-dr-code-acc");
+  if (codeAcc) codeAcc.hidden = !changed.length && !ev.diff_text;
+  setText(
+    "cw-dr-diff-title",
+    (C.rawCodeDrawerTitle || "View underlying source code changes") + " (" + changed.length + " " + (C.filesUnit || "files") +
+    (changed.length ? (", +" + totAdd + " / -" + totDel) : "") + ")"
+  );
+  setText("cw-dr-diff-sub", C.rawCodeFoldHint || "Collapsed by default");
+  const fullDiffText = String(ev.diff_text || "");
+  const viewDiffBtn = document.getElementById("cw-dr-view-diff");
+  if (viewDiffBtn) viewDiffBtn.hidden = !changed.length && !fullDiffText;
+
+  const diffSig = tk.task_id + "|" + (tk.head_commit || "") + "|" + changed.length + "|" + totAdd + "|" + totDel + "|" + fullDiffText.length;
+  if (diffSig !== cwLastDiffSig) {
+    cwLastDiffSig = diffSig;
+    const diffChunksByPath = new Map();
+    if (fullDiffText) {
+      fullDiffText.split(/(?=^diff --git )/m).forEach(ch => {
+        if (!ch.trim()) return;
+        const mB = ch.match(/^\+\+\+\s+b\/(.+)$/m) || ch.match(/^diff --git a\/.+ b\/(.+)$/m);
+        if (mB && mB[1]) {
+          diffChunksByPath.set(mB[1].trim(), ch.trim());
+        }
+      });
+    }
+    const filesEl = document.getElementById("cw-dr-files-list");
+    if (filesEl) {
+      if (!changed.length) {
+        filesEl.innerHTML = '<div class="cw-dr-lineage">' + esc(isActivelyRunning ? (C.diffRunningHint || "Diff will appear automatically once the worker finishes.") : (C.noDiffLines || "No line changes compared to base commit.")) + '</div>';
+      } else {
+        filesEl.innerHTML = changed.map((f, idx) => {
+          const fChunk = diffChunksByPath.get(f.path) || "";
+          const openAttr = idx < 4 ? " open" : "";
+          return '<details class="cw-inline-file"' + openAttr + '>' +
+            '<summary class="cw-file-row mono">' +
+              '<span>' + esc(f.path) + '</span>' +
+              '<span class="cw-file-stat">' +
+                '<span class="cw-add">+' + esc(f.additions || 0) + '</span>' +
+                '<span class="cw-del">-' + esc(f.deletions || 0) + '</span>' +
+              '</span>' +
+            '</summary>' +
+            '<div class="cw-inline-diff-body">' +
+              (fChunk ? renderDiffTextHtml(fChunk) : '<div class="diff-line">' + esc(C.clickFullDiffHint || "Click Full screen to view full patch") + '</div>') +
+            '</div>' +
+          '</details>';
+        }).join("");
+      }
+    }
+  }
+
+  setText("cw-dr-goal", tk.goal || tk.title);
+  const openWtBtn = document.getElementById("cw-dr-open-wt");
+  if (openWtBtn) openWtBtn.hidden = !tk.worktree_path;
+  setText("cw-dr-wt-path", tk.worktree_path ? ("Worktree: " + tk.worktree_path) : (C.worktreeCleaned || "Worktree merged / cleaned"));
+
+  const hist = Array.isArray(tk.history) ? tk.history : [];
+  setText("cw-dr-hist-cnt", String(hist.length));
+  document.getElementById("cw-dr-hist-list").innerHTML = hist.slice().reverse().map(h =>
+    '<div class="cw-hist-item">' +
+      '<span class="mono meta-tag">' + esc(fmtTime(h.ts)) + '</span> ' +
+      '<strong>' + esc(h.actor || "") + '</strong>: ' + esc(h.detail || h.event || "") +
+    '</div>'
+  ).join("");
+
+  const vBar = document.getElementById("cw-dr-verdict-bar");
+  const installedRunners = cwRunners.filter(r => r.installed);
+  const runnersKey = installedRunners.map(r => r.engine).join(",");
+  const verdictSig = currentLang + "|" + tk.task_id + "|" + tk.status + "|" + isActivelyRunning + "|" + (tk.assigned_agent || "") + "|" + changed.length + "|" + runnersKey;
+  const activeInVerdict = vBar && document.activeElement && vBar.contains(document.activeElement) && document.activeElement.id === "cw-dr-steer-in";
+  if (vBar && verdictSig !== cwLastVerdictSig && !activeInVerdict) {
+    cwLastVerdictSig = verdictSig;
+    const buildEngSelect = (prefAg) => {
+      if (!installedRunners.length) return "";
+      const prefLow = String(prefAg || (cwPrefs && cwPrefs.default_engine) || "").toLowerCase();
+      const chosen = installedRunners.some(r => String(r.engine).toLowerCase() === prefLow)
+        ? prefLow
+        : String(installedRunners[0].engine).toLowerCase();
+      return '<select class="select cw-eng-sel" id="cw-dr-engine-sel">' +
+        installedRunners.map(r =>
+          '<option value="' + esc(r.engine) + '"' + (String(r.engine).toLowerCase() === chosen ? ' selected' : '') + '>' +
+            esc(r.label) +
+          '</option>'
+        ).join("") +
+      '</select>';
+    };
+
+    const rows = [];
+    if (!isActivelyRunning && tk.status !== "accepted" && tk.status !== "blocked_dep" && installedRunners.length) {
+      rows.push(
+        '<div class="cw-steer-row">' +
+          '<input type="text" class="input cw-steer-in" id="cw-dr-steer-in" maxlength="1000" placeholder="' + esc(C.steerInputPh || "Want a tweak? Type one sentence and press Enter to revise...") + '">' +
+          '<button type="button" class="btn btn-sm" data-action="cw-steer-submit">' + esc(C.steerSendBtn || "Revise") + '</button>' +
+        '</div>'
+      );
+    }
+
+    const primaryBtns = [];
+    const secondaryBtns = [];
+    const needsAgyLogin = String((rSnap && rSnap.error) || tk.review_note || "").toLowerCase().includes("sign in");
+    if (needsAgyLogin) {
+      primaryBtns.push('<button type="button" class="btn btn-sm" data-action="cw-copy-agy-login">' + esc(C.copyAgyLoginBtn || "Copy login cmd: agy") + '</button>');
+    }
+    if (isActivelyRunning) {
+      primaryBtns.push('<button type="button" class="btn btn-danger btn-sm" data-action="cw-stop-runner">' + esc(C.stopRunnerBtn || "Stop") + '</button>');
+    } else if (effSt === "review") {
+      primaryBtns.push('<button type="button" class="btn btn-primary btn-sm" data-action="cw-task-op" data-op="accept">' + esc(C.acceptMergeBtn || "Merge into project") + '</button>');
+      if (installedRunners.length) secondaryBtns.push(buildEngSelect(tk.claimed_by || tk.assigned_agent));
+      secondaryBtns.push('<button type="button" class="btn btn-ghost btn-sm" data-action="cw-discard-task">' + esc(C.discardWtBtn || "Discard copy") + '</button>');
+    } else if (tk.status === "pending_approval") {
+      if (installedRunners.length) {
+        primaryBtns.push('<button type="button" class="btn btn-primary btn-sm" data-action="cw-autorun-task">' + esc(C.approveAndAutoRunBtn || "Approve & start") + '</button>');
+        secondaryBtns.push(buildEngSelect(tk.assigned_agent));
+      } else {
+        primaryBtns.push('<button type="button" class="btn btn-primary btn-sm" data-action="cw-task-op" data-op="approve">' + esc(C.approveDispatchBtn || "Approve") + '</button>');
+      }
+      secondaryBtns.push('<button type="button" class="btn btn-ghost btn-sm" data-action="cw-discard-task">' + esc(C.discardWtBtn || "Discard copy") + '</button>');
+    } else if (effSt === "queued" || tk.status === "failed") {
+      if (installedRunners.length) {
+        primaryBtns.push('<button type="button" class="btn btn-primary btn-sm" data-action="cw-autorun-task">' + esc(C.autoRunTaskBtn || "Start now") + '</button>');
+        secondaryBtns.push(buildEngSelect(tk.claimed_by || tk.assigned_agent));
+      }
+      secondaryBtns.push('<button type="button" class="btn btn-ghost btn-sm" data-action="cw-discard-task">' + esc(C.discardWtBtn || "Discard copy") + '</button>');
+    }
+
+    if (primaryBtns.length || secondaryBtns.length) {
+      rows.push(
+        '<div class="cw-verdict-acts">' +
+          '<div class="cw-verdict-primary">' + primaryBtns.join("") + '</div>' +
+          '<div class="cw-verdict-secondary">' + secondaryBtns.join("") + '</div>' +
+        '</div>'
+      );
+    }
+    vBar.innerHTML = rows.join("");
+  }
+}
+
+function openCollabTaskDiff(filterPath) {
+  const L = tr();
+  const C = L.cw || {};
+  const tk = cwSelectedDetail;
+  if (!tk || !tk.evidence) return;
+  const fullDiff = String(tk.evidence.diff_text || "");
+  setText("diff-title", tk.title);
+  setText("diff-sub", (tk.worktree_branch || tk.task_id) + (filterPath ? (" · " + filterPath) : ""));
+  setDlgErr("diff-err", "");
+  const restBtn = document.getElementById("diff-restore-btn");
+  if (restBtn) restBtn.hidden = true;
+
+  let targetDiff = fullDiff;
+  if (filterPath && fullDiff) {
+    const chunks = fullDiff.split(/(?=^diff --git )/m);
+    const matched = chunks.filter(ch => ch.includes("b/" + filterPath));
+    if (matched.length) targetDiff = matched.join("\n");
+  }
+  const box = document.getElementById("diff-content");
+  box.innerHTML = targetDiff.trim()
+    ? renderDiffTextHtml(targetDiff)
+    : '<div style="color:var(--muted)">' + esc(C.noDiffLines || L.diffEmpty) + '</div>';
+  openModal("diff-dialog");
+}
+
+function openConnectAgentsDialog() {
+  const L = tr();
+  const C = L.cw || {};
+  const listEl = document.getElementById("cad-list");
+  if (listEl) {
+    listEl.innerHTML = cwAgents.map((ag, idx) =>
+      '<div class="cad-card">' +
+        '<div class="cad-head">' +
+          '<div>' +
+            '<span class="cad-name">' + esc(ag.name) + '</span> ' +
+            '<span class="pill ' + (ag.detected ? 'ok' : '') + '">' +
+              esc(ag.detected ? (C.agentDetected || "Detected on PC") : (C.agentNotDetected || "Not detected")) +
+            '</span>' +
+          '</div>' +
+          '<span class="meta-tag mono">' + esc(ag.endpoint) + '</span>' +
+        '</div>' +
+        '<div class="cad-cmd mono">' + esc(ag.setup_cmd) + '</div>' +
+        '<div class="cad-acts">' +
+          '<button type="button" class="btn btn-xs" data-action="cad-copy-setup" data-idx="' + idx + '">' + esc(C.copySetupCmd || "Copy MCP config") + '</button>' +
+          '<button type="button" class="btn btn-xs" data-action="cad-copy-prompt" data-idx="' + idx + '">' + esc(C.copyWorkerPrompt || "Copy role prompt") + '</button>' +
+        '</div>' +
+      '</div>'
+    ).join("");
+  }
+  openModal("connect-agents-dialog");
+}
+
+function openCwBuilderDialog(mode) {
+  const L = tr();
+  const C = L.cw || {};
+  cwBuilderMode = mode;
+  setDlgErr("cbd-err", "");
+  const batchFields = document.getElementById("cbd-batch-fields");
+  const tplBtn = document.getElementById("cbd-tpl-btn");
+  const addRowBtn = document.getElementById("cbd-add-row-btn");
+  const autoWrap = document.getElementById("cbd-autorun-wrap");
+  const hasCli = cwRunners.some(r => r.installed);
+  if (batchFields) batchFields.hidden = (mode === "node");
+  if (tplBtn) tplBtn.hidden = (mode === "node");
+  if (addRowBtn) addRowBtn.hidden = (mode === "node");
+  if (autoWrap) autoWrap.hidden = (mode === "node") || !hasCli;
+  setText("cbd-title", mode === "node" ? (C.addNodeDlgTitle || "Add task node to workflow") : (C.newBatchDlgTitle || "New DAG Workflow"));
+  setText("cbd-submit", mode === "node" ? (C.addNodeBtn || "+ Add node") : (C.createBatchSubmit || "Create workflow"));
+
+  const repoSel = document.getElementById("cbd-repo-sel");
+  populateCwRepoSelect(repoSel, cwPrefs && cwPrefs.default_repo);
+  const titleIn = document.getElementById("cbd-title-in");
+  if (titleIn && !titleIn.value) {
+    titleIn.value = "";
+  }
+
+  const defAg = (cwPrefs && cwPrefs.default_engine) || (cwRunners.find(r => r.installed) || {}).engine || "codex";
+  cwBuilderRows = [
+    { key: "t1", title: "", agent: defAg, dep: "", goal: "", verify_cmd: "" }
+  ];
+  renderCwBuilderRows();
+  openModal("cw-batch-dialog");
+}
+
+function renderCwBuilderRows() {
+  const C = tr().cw || {};
+  const wrap = document.getElementById("cbd-rows");
+  if (!wrap) return;
+  const upstreamChoices = cwBuilderMode === "node"
+    ? cwTasks.map(tk => ({ id: tk.task_id, label: tk.title.slice(0, 26) }))
+    : cwBuilderRows.map((r, i) => ({ id: r.key, label: "#" + (i + 1) + " " + (r.title || r.key).slice(0, 18) }));
+
+  const workerChoices = cwRunners.filter(r => r.installed).map(r => ({ id: r.engine, label: r.label }));
+  if (!workerChoices.length) {
+    workerChoices.push(
+      { id: "codex", label: "Codex CLI" },
+      { id: "claude-code", label: "Claude Code" },
+      { id: "gemini-cli", label: "Gemini CLI" },
+      { id: "antigravity", label: "Antigravity CLI (agy)" },
+      { id: "opencode", label: "OpenCode" }
+    );
+  }
+
+  wrap.innerHTML = cwBuilderRows.map((row, idx) => {
+    const depOpts = ['<option value="">' + esc(C.noDepOpt || "No prerequisite") + '</option>']
+      .concat(
+        upstreamChoices
+          .filter(ch => cwBuilderMode === "node" || ch.id !== row.key)
+          .map(ch => '<option value="' + esc(ch.id) + '"' + (row.dep === ch.id ? ' selected' : '') + '>' + esc(C.afterPrefix || "After: ") + esc(ch.label) + '</option>')
+      ).join("");
+    const agOpts = workerChoices.map(wc =>
+      '<option value="' + esc(wc.id) + '"' + (row.agent === wc.id ? ' selected' : '') + '>' + esc(wc.label) + '</option>'
+    ).join("");
+    return '<div class="cbd-row" data-row-idx="' + idx + '">' +
+      '<div class="cbd-row-top">' +
+        '<span class="pill mono">#' + (idx + 1) + '</span>' +
+        '<input type="text" class="input full cbd-in-title" data-idx="' + idx + '" value="' + esc(row.title) + '" placeholder="' + esc(C.nodeTitlePh || "Task title...") + '">' +
+        '<select class="select cbd-in-agent" data-idx="' + idx + '">' + agOpts + '</select>' +
+        '<select class="select cbd-in-dep" data-idx="' + idx + '">' + depOpts + '</select>' +
+        (cwBuilderRows.length > 1
+          ? ('<button type="button" class="btn btn-ghost btn-xs" data-action="cbd-remove-row" data-idx="' + idx + '">&times;</button>')
+          : '<span></span>') +
+      '</div>' +
+      '<div class="field-row">' +
+        '<input type="text" class="input full cbd-in-goal" data-idx="' + idx + '" value="' + esc(row.goal) + '" placeholder="' + esc(C.nodeGoalPh || "Concrete task goal & acceptance standard...") + '">' +
+        '<input type="text" class="input mono full cbd-in-verify" data-idx="' + idx + '" value="' + esc(row.verify_cmd) + '" placeholder="' + esc(C.nodeVerifyPh || "Verify cmd (optional), e.g. pytest") + '">' +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+
+function syncCwBuilderDomToState() {
+  const wrap = document.getElementById("cbd-rows");
+  if (!wrap || typeof wrap.querySelectorAll !== "function") return;
+  wrap.querySelectorAll(".cbd-in-title").forEach(el => {
+    const i = Number(el.dataset.idx);
+    if (cwBuilderRows[i]) cwBuilderRows[i].title = el.value;
+  });
+  wrap.querySelectorAll(".cbd-in-agent").forEach(el => {
+    const i = Number(el.dataset.idx);
+    if (cwBuilderRows[i]) cwBuilderRows[i].agent = el.value;
+  });
+  wrap.querySelectorAll(".cbd-in-dep").forEach(el => {
+    const i = Number(el.dataset.idx);
+    if (cwBuilderRows[i]) cwBuilderRows[i].dep = el.value;
+  });
+  wrap.querySelectorAll(".cbd-in-goal").forEach(el => {
+    const i = Number(el.dataset.idx);
+    if (cwBuilderRows[i]) cwBuilderRows[i].goal = el.value;
+  });
+  wrap.querySelectorAll(".cbd-in-verify").forEach(el => {
+    const i = Number(el.dataset.idx);
+    if (cwBuilderRows[i]) cwBuilderRows[i].verify_cmd = el.value;
+  });
+}
+
+async function handleCollabWorkbenchAction(act, actEl, L) {
+  const C = L.cw || {};
+  if (act === "open-connect-agents") {
+    if (!cwAgents.length) await loadCollabDag(false);
+    openConnectAgentsDialog();
+    return true;
+  }
+  if (act === "cad-copy-setup") {
+    const ag = cwAgents[Number(actEl.dataset.idx) || 0];
+    if (ag) {
+      await copyText(ag.setup_cmd);
+      showToast(C.toastCopiedAgentCmd || "Copied agent MCP setup");
+    }
+    return true;
+  }
+  if (act === "cad-copy-prompt") {
+    const ag = cwAgents[Number(actEl.dataset.idx) || 0];
+    if (ag) {
+      await copyText(ag.worker_prompt);
+      showToast(C.toastCopiedPrompt || "Copied role prompt");
+    }
+    return true;
+  }
+  const moreMenu = document.getElementById("cw-more-menu");
+  if (moreMenu && moreMenu.open && act.startsWith("cw-")) {
+    moreMenu.open = false;
+  }
+  if (act === "cw-dismiss-guide") {
+    cwGuideDismissed = true;
+    try { localStorage.setItem("gembridge-cw-guide-dismissed", "1"); } catch (e) {}
+    renderCollabWorkbench();
+    return true;
+  }
+  if (act === "cw-show-guide") {
+    cwGuideDismissed = false;
+    try { localStorage.removeItem("gembridge-cw-guide-dismissed"); } catch (e) {}
+    renderCollabWorkbench();
+    return true;
+  }
+  if (act === "cw-set-filter") {
+    cwFilter = actEl.dataset.cwFilter || "active";
+    lastSig.cwCanvas = "";
+    renderCollabWorkbench();
+    return true;
+  }
+  if (act === "cw-clear-merged") {
+    const res = await apiPost("/_local/api/collab/dag/batch", { mode: "clear_merged" });
+    await Promise.all([loadCollabDag(false, ""), refresh(false)]);
+    showToast((C.toastClearedMerged || "Cleared merged tasks") + " (" + (res.cleared_count || 0) + ")");
+    return true;
+  }
+  if (act === "cw-copy-agy-login") {
+    await copyText("agy");
+    showToast(C.toastCopiedAgyLogin || "Copied 'agy': run it once in your terminal to sign in");
+    return true;
+  }
+  if (act === "cw-toggle-autojudge") {
+    const next = !(cwPrefs && cwPrefs.auto_ai_review);
+    await saveCwCockpitPrefs({ auto_ai_review: next });
+    showToast(next ? (C.toastAutoJudgeOn || "Independent AI cross-review enabled automatically after edits") : (C.toastAutoJudgeOff || "Automatic AI cross-review turned off"));
+    return true;
+  }
+  if (act === "cw-run-judge") {
+    if (!cwSelectedTaskId) return true;
+    const tidJ = cwSelectedTaskId;
+    const jSel = document.getElementById("cw-dr-judge-sel");
+    const chosenRev = jSel ? jSel.value : "";
+    cwJudgingTaskId = tidJ;
+    lastSig.cwDrawer = "";
+    renderCollabDrawer();
+    try {
+      const res = await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(tidJ) + "/action", {
+        op: "ai_review",
+        reviewer: chosenRev,
+        lang: currentLang
+      });
+      if (res.task && res.task.task_id === cwSelectedTaskId) {
+        cwSelectedDetail = res.task;
+      }
+      await loadCollabDag(false);
+      showToast(C.toastJudgeDone || "Independent AI review completed");
+    } catch (e) {
+      showToast(t("toastErr", { msg: e.message }));
+    } finally {
+      cwJudgingTaskId = "";
+      lastSig.cwDrawer = "";
+      renderCollabDrawer();
+    }
+    return true;
+  }
+  if (act === "cw-apply-judge-fix") {
+    if (!cwSelectedTaskId) return true;
+    const tkCur = cwSelectedDetail || cwAllTasks.find(x => x.task_id === cwSelectedTaskId);
+    const fixNote = tkCur && tkCur.evidence && tkCur.evidence.ai_review && tkCur.evidence.ai_review.fix_prompt;
+    if (!fixNote) return true;
+    const engEl = document.getElementById("cw-dr-engine-sel");
+    const prefEng = engEl ? engEl.value : ((tkCur && (tkCur.claimed_by || tkCur.assigned_agent)) || "");
+    cwLastVerdictSig = "";
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op: "steer",
+      review_note: fixNote,
+      engine: prefEng
+    });
+    await Promise.all([loadCollabDag(false), loadCollabTaskDetail(cwSelectedTaskId, false), refresh(false)]);
+    showToast(C.toastSteerStarted || "Worker is applying the judge's suggested fix");
+    return true;
+  }
+  if (act === "cw-enable-collab-toolset") {
+    const curDis = Array.isArray(latestData && latestData.disabled_toolsets) ? latestData.disabled_toolsets : [];
+    const nextDis = curDis.filter(x => x !== "collab");
+    await apiPost("/_local/api/config", { disabled_toolsets: nextDis });
+    cwCollabToolsetEnabled = true;
+    await Promise.all([refresh(false), loadCollabDag(false)]);
+    showToast(C.toastToolsetEnabled || "Enabled collab_board tool for connected chat agents");
+    return true;
+  }
+  if (act === "cw-toggle-autochat") {
+    const next = !(cwPrefs && cwPrefs.auto_execute_chat);
+    const resP = await saveCwCockpitPrefs({ auto_execute_chat: next });
+    if (resP && resP.collab_toolset_enabled) {
+      cwCollabToolsetEnabled = true;
+      refresh(false);
+    }
+    showToast(next ? (C.toastAutoChatOn || "Chat plans will now auto-run in isolated Git copies") : (C.toastAutoChatOff || "Chat auto-run turned off (manual approval)"));
+    return true;
+  }
+  if (act === "cw-steer-submit") {
+    if (!cwSelectedTaskId) return true;
+    const steerIn = document.getElementById("cw-dr-steer-in");
+    const note = (steerIn && steerIn.value.trim()) || "";
+    if (!note) {
+      if (steerIn) { try { steerIn.focus(); } catch (e) {} }
+      return true;
+    }
+    const engEl = document.getElementById("cw-dr-engine-sel");
+    const prefEng = engEl ? engEl.value : "";
+    if (steerIn) steerIn.value = "";
+    cwLastVerdictSig = "";
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op: "steer",
+      review_note: note,
+      engine: prefEng
+    });
+    await Promise.all([loadCollabDag(false), loadCollabTaskDetail(cwSelectedTaskId, false), refresh(false)]);
+    showToast(C.toastSteerStarted || "Sent revision instruction; worker is updating isolated copy");
+    return true;
+  }
+  if (act === "cw-discard-task") {
+    if (!cwSelectedTaskId) return true;
+    const tidToDiscard = cwSelectedTaskId;
+    openConfirm(
+      C.discardConfirmTitle || "Discard isolated copy?",
+      C.discardConfirmDesc || "Deletes this temporary isolated Git worktree. Your main repository stays untouched.",
+      C.discardWtBtn || "Discard copy",
+      async () => {
+        await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(tidToDiscard) + "/action", {
+          op: "discard"
+        });
+        cwSelectedTaskId = "";
+        cwSelectedDetail = null;
+        cwLastDiffSig = "";
+        cwLastVerdictSig = "";
+        await Promise.all([loadCollabDag(false, ""), refresh(false)]);
+        showToast(C.toastDiscarded || "Isolated copy discarded");
+      }
+    );
+    return true;
+  }
+  if (act === "cw-set-mode") {
+    cwMode = actEl.dataset.cwMode === "canvas" ? "canvas" : "list";
+    if (cwMode === "canvas") cwNeedsInitialFit = true;
+    lastSig.cwCanvas = "";
+    renderCollabWorkbench();
+    return true;
+  }
+  if (act === "cw-refresh") {
+    await loadCollabDag(true);
+    return true;
+  }
+  if (act === "cw-zoom-in") {
+    cwZoom = Math.min(1.85, cwZoom + 0.15);
+    applyCwPlaneTransform();
+    return true;
+  }
+  if (act === "cw-zoom-out") {
+    cwZoom = Math.max(0.45, cwZoom - 0.15);
+    applyCwPlaneTransform();
+    return true;
+  }
+  if (act === "cw-zoom-fit") {
+    fitCollabCanvas();
+    return true;
+  }
+  if (act === "cw-toggle-grid") {
+    cwGridOn = !cwGridOn;
+    renderCollabWorkbench();
+    return true;
+  }
+  if (act === "cw-select-task") {
+    const tid = actEl.dataset.taskId || "";
+    const bid = actEl.dataset.batchId || "";
+    cwSelectedTaskId = tid;
+    cwSelectedDetail = cwAllTasks.find(x => x.task_id === tid) || cwTasks.find(x => x.task_id === tid) || null;
+    cwLastDiffSig = "";
+    cwLastVerdictSig = "";
+    lastSig.cwCanvas = "";
+    lastSig.cwDrawer = "";
+    if (bid && (!cwActiveBatch || cwActiveBatch.batch_id !== bid)) {
+      await loadCollabDag(false, bid);
+    } else {
+      renderCollabWorkbench();
+      await loadCollabTaskDetail(tid, false);
+    }
+    return true;
+  }
+  if (act === "cw-close-drawer") {
+    cwSelectedTaskId = "";
+    cwSelectedDetail = null;
+    lastSig.cwCanvas = "";
+    renderCollabWorkbench();
+    return true;
+  }
+  if (act === "cw-seed-demo") {
+    const res = await apiPost("/_local/api/collab/dag/batch", { mode: "seed_demo", lang: currentLang });
+    cwBatches = res.batches || [];
+    cwActiveBatch = res.active_batch || null;
+    cwTasks = res.tasks || [];
+    cwAllTasks = Array.isArray(res.all_tasks) && res.all_tasks.length ? res.all_tasks : cwTasks;
+    cwNeedsInitialFit = true;
+    const revNode = cwTasks.find(x => x.status === "review") || cwTasks[0];
+    cwSelectedTaskId = revNode ? revNode.task_id : "";
+    cwSelectedDetail = null;
+    lastSig.cwCanvas = "";
+    renderCollabWorkbench();
+    if (cwSelectedTaskId) await loadCollabTaskDetail(cwSelectedTaskId, false);
+    refresh(false);
+    showToast(C.toastDemoReady || "Sandbox DAG walkthrough ready");
+    return true;
+  }
+  if (act === "cw-delete-batch") {
+    if (!cwActiveBatch) return true;
+    const bid = cwActiveBatch.batch_id;
+    openConfirm(
+      C.delBatchConfirmTitle || "Delete DAG workflow?",
+      C.delBatchConfirmDesc || "This removes the workflow record and cleans up any unmerged temporary isolated worktrees.",
+      L.memDeleteBtn || "Delete",
+      async () => {
+        await apiPost("/_local/api/collab/dag/batches/" + encodeURIComponent(bid) + "/delete", {});
+        cwSelectedTaskId = "";
+        cwSelectedDetail = null;
+        cwActiveBatch = null;
+        cwTasks = [];
+        cwAllTasks = [];
+        await Promise.all([loadCollabDag(false, ""), refresh(false)]);
+      }
+    );
+    return true;
+  }
+  if (act === "cw-open-new-batch") {
+    openCwBuilderDialog("batch");
+    return true;
+  }
+  if (act === "cw-open-add-task") {
+    openCwBuilderDialog("node");
+    return true;
+  }
+  if (act === "cbd-add-row") {
+    syncCwBuilderDomToState();
+    if (cwBuilderRows.length < 12) {
+      cwBuilderRows.push({
+        key: "t" + (cwBuilderRows.length + 1) + "_" + Date.now().toString(36).slice(-3),
+        title: "",
+        agent: "codex",
+        dep: cwBuilderRows[cwBuilderRows.length - 1].key,
+        goal: "",
+        verify_cmd: ""
+      });
+      renderCwBuilderRows();
+    }
+    return true;
+  }
+  if (act === "cbd-remove-row") {
+    syncCwBuilderDomToState();
+    const idx = Number(actEl.dataset.idx);
+    if (cwBuilderRows.length > 1) {
+      cwBuilderRows.splice(idx, 1);
+      renderCwBuilderRows();
+    }
+    return true;
+  }
+  if (act === "cbd-fill-template") {
+    const isZh = currentLang.startsWith("zh");
+    const titleIn = document.getElementById("cbd-title-in");
+    if (titleIn && !titleIn.value.trim()) {
+      titleIn.value = isZh ? "功能模块并行开发与回归验证" : "Parallel Feature & Regression Pipeline";
+    }
+    cwBuilderRows = [
+      {
+        key: "t1",
+        title: isZh ? "实现核心数据模型与接口" : "Implement core data model & API",
+        agent: "claude-code",
+        dep: "",
+        goal: isZh ? "在独立 Worktree 完成后端接口实现并通过基础单测" : "Implement backend API in isolated worktree",
+        verify_cmd: "python -m unittest"
+      },
+      {
+        key: "t2",
+        title: isZh ? "构建前端交互视图" : "Build interactive UI components",
+        agent: "antigravity",
+        dep: "",
+        goal: isZh ? "并行实现前端界面组件，保持零外部依赖" : "Implement frontend UI components in parallel",
+        verify_cmd: "node --check gateway/ui_assets/app.js"
+      },
+      {
+        key: "t3",
+        title: isZh ? "端到端联调与边界门禁验收" : "End-to-end integration & security gate",
+        agent: "codex",
+        dep: "t1",
+        goal: isZh ? "上游接口合并后执行联调回归与安全边界测试" : "Run integration & boundary regression checks",
+        verify_cmd: "python -m unittest"
+      }
+    ];
+    renderCwBuilderRows();
+    return true;
+  }
+  if (act === "cbd-submit") {
+    setDlgErr("cbd-err", "");
+    syncCwBuilderDomToState();
+    try {
+      if (cwBuilderMode === "node") {
+        if (!cwActiveBatch) return true;
+        const r0 = cwBuilderRows[0];
+        if (!r0 || !r0.title.trim()) {
+          setDlgErr("cbd-err", C.errNeedTaskTitle || "Enter a task title.");
+          return true;
+        }
+        const res = await apiPost("/_local/api/collab/dag/tasks", {
+          batch_id: cwActiveBatch.batch_id,
+          title: r0.title.trim(),
+          goal: r0.goal.trim(),
+          assigned_agent: r0.agent,
+          depends_on: r0.dep ? [r0.dep] : [],
+          verify_cmd: r0.verify_cmd.trim()
+        });
+        closeModal("cw-batch-dialog");
+        if (res.task) cwSelectedTaskId = res.task.task_id;
+        await Promise.all([loadCollabDag(false), refresh(false)]);
+      } else {
+        const bTitle = (document.getElementById("cbd-title-in").value || "").trim();
+        const repoHint = (document.getElementById("cbd-repo-sel").value || ".").trim();
+        const validRows = cwBuilderRows.filter(r => r.title && r.title.trim());
+        if (!bTitle || !validRows.length) {
+          setDlgErr("cbd-err", C.errNeedBatchAndTask || "Enter a workflow title and at least one task node.");
+          return true;
+        }
+        const tasksPayload = validRows.map(r => ({
+          id: r.key,
+          title: r.title.trim(),
+          goal: r.goal.trim() || r.title.trim(),
+          assigned_agent: r.agent,
+          depends_on: r.dep ? [r.dep] : [],
+          verify_cmd: r.verify_cmd.trim()
+        }));
+        const autoChk = document.getElementById("cbd-autorun-chk");
+        const res = await apiPost("/_local/api/collab/dag/batch", {
+          title: bTitle,
+          repo_hint: repoHint,
+          tasks: tasksPayload,
+          auto_run: !!(autoChk && autoChk.checked && cwRunners.some(r => r.installed))
+        });
+        closeModal("cw-batch-dialog");
+        cwActiveBatch = res.active_batch || null;
+        cwNeedsInitialFit = true;
+        await Promise.all([loadCollabDag(false, cwActiveBatch ? cwActiveBatch.batch_id : ""), refresh(false)]);
+      }
+    } catch (e) {
+      setDlgErr("cbd-err", e.message);
+    }
+    return true;
+  }
+  if (act === "cw-approve-batch") {
+    if (!cwActiveBatch) return true;
+    const firstTid = cwTasks[0] ? cwTasks[0].task_id : "tsk_batch";
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(firstTid) + "/action", {
+      op: "approve_batch",
+      batch_id: cwActiveBatch.batch_id
+    });
+    await Promise.all([loadCollabDag(false), refresh(false)]);
+    showToast(C.toastApproved || "Approved pending tasks");
+    return true;
+  }
+  if (act === "cw-autorun-ready") {
+    if (!cwActiveBatch) return true;
+    const firstTid = cwTasks[0] ? cwTasks[0].task_id : "tsk_batch";
+    const res = await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(firstTid) + "/action", {
+      op: "auto_run_ready",
+      batch_id: cwActiveBatch.batch_id
+    });
+    const cnt = (res.launched || []).length;
+    if (res.launched && res.launched[0]) cwSelectedTaskId = res.launched[0];
+    await Promise.all([loadCollabDag(false), refresh(false)]);
+    showToast((C.toastAutoStarted || "Auto-Runner launched tasks") + " (" + cnt + ")");
+    return true;
+  }
+  if (act === "cw-autorun-task") {
+    if (!cwSelectedTaskId) return true;
+    const engEl = document.getElementById("cw-dr-engine-sel");
+    const prefEng = engEl ? engEl.value : "";
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op: "auto_run",
+      engine: prefEng
+    });
+    await Promise.all([loadCollabDag(false), loadCollabTaskDetail(cwSelectedTaskId, false), refresh(false)]);
+    showToast(C.toastAutoStarted || "Background CLI runner started");
+    return true;
+  }
+  if (act === "cw-stop-runner") {
+    if (!cwSelectedTaskId) return true;
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op: "stop_runner"
+    });
+    await Promise.all([loadCollabDag(false), loadCollabTaskDetail(cwSelectedTaskId, false)]);
+    showToast(C.toastRunnerStopped || "Stopped CLI runner");
+    return true;
+  }
+  if (act === "cw-task-op") {
+    if (!cwSelectedTaskId) return true;
+    const op = actEl.dataset.op;
+    const tk = cwSelectedDetail || cwTasks.find(x => x.task_id === cwSelectedTaskId);
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op,
+      agent: tk ? tk.assigned_agent : "local-worker"
+    });
+    await Promise.all([loadCollabDag(false), refresh(false)]);
+    if (op === "accept") showToast(C.toastAcceptedMerged || "Accepted & merged into target branch");
+    else if (op === "capture_evidence") showToast(C.toastCaptured || "Objective Git diff captured");
+    else if (op === "start_worktree") showToast(C.toastWtReady || "Isolated Git worktree provisioned");
+    return true;
+  }
+  if (act === "cw-run-verify") {
+    if (!cwSelectedTaskId) return true;
+    const cmd = (document.getElementById("cw-dr-verify-in").value || "").trim();
+    const res = await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op: "verify",
+      verify_cmd: cmd
+    });
+    if (res.task) {
+      cwSelectedDetail = res.task;
+      lastSig.cwDrawer = "";
+      renderCollabDrawer();
+    }
+    await loadCollabDag(false);
+    return true;
+  }
+  if (act === "cw-refresh-evidence") {
+    if (cwSelectedTaskId) await loadCollabTaskDetail(cwSelectedTaskId, true);
+    return true;
+  }
+  if (act === "cw-open-diff") {
+    openCollabTaskDiff("");
+    return true;
+  }
+  if (act === "cw-file-diff") {
+    openCollabTaskDiff(actEl.dataset.path || "");
+    return true;
+  }
+  if (act === "cw-submit-answer") {
+    if (!cwSelectedTaskId) return true;
+    const ansEl = document.getElementById("cw-dr-answer-in");
+    const ans = (ansEl && ansEl.value.trim()) || "";
+    if (!ans) return true;
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op: "answer",
+      answer: ans
+    });
+    if (ansEl) ansEl.value = "";
+    await Promise.all([loadCollabDag(false), refresh(false)]);
+    showToast(C.toastAnswered || "Reply sent; task resumed");
+    return true;
+  }
+  if (act === "cw-open-rework") {
+    if (!cwSelectedTaskId) return true;
+    const tk = cwSelectedDetail || cwTasks.find(x => x.task_id === cwSelectedTaskId);
+    setDlgErr("crd-err", "");
+    const agSel = document.getElementById("crd-agent-sel");
+    if (agSel && tk) agSel.value = tk.assigned_agent || "claude-code";
+    const noteIn = document.getElementById("crd-note-in");
+    if (noteIn) noteIn.value = "";
+    openModal("cw-rework-dialog");
+    return true;
+  }
+  if (act === "crd-submit") {
+    if (!cwSelectedTaskId) return true;
+    setDlgErr("crd-err", "");
+    try {
+      const ag = document.getElementById("crd-agent-sel").value;
+      const note = (document.getElementById("crd-note-in").value || "").trim();
+      await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+        op: "rework",
+        assigned_agent: ag,
+        review_note: note
+      });
+      closeModal("cw-rework-dialog");
+      await Promise.all([loadCollabDag(false), refresh(false)]);
+      showToast(C.toastReworkSent || "Sent back for rework");
+    } catch (e) {
+      setDlgErr("crd-err", e.message);
+    }
+    return true;
+  }
+  if (act === "cw-reset-rounds") {
+    if (!cwSelectedTaskId) return true;
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op: "rework",
+      reset_rounds: true,
+      review_note: "Reset round counter by Chief"
+    });
+    await Promise.all([loadCollabDag(false), refresh(false)]);
+    return true;
+  }
+  if (act === "cw-open-folder") {
+    if (!cwSelectedTaskId) return true;
+    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+      op: "open_folder",
+      folder: actEl.dataset.folder || "handoff"
+    });
+    return true;
+  }
+  if (act === "cw-copy-claim") {
+    if (!cwSelectedTaskId) return true;
+    const cmd = 'collab_board(action="dag_claim", task_id="' + cwSelectedTaskId + '")';
+    await copyText(cmd);
+    showToast(C.toastCopiedPrompt || "Copied claim command");
+    return true;
+  }
+  return false;
+}
+
+// Interactive Pan, Wheel Zoom, Quick Dispatch, Cockpit Prefs & Drawer Resizer Wiring
+(function wireCollabCanvasInteractions() {
+  const repoBarSel = document.getElementById("cw-repo-select");
+  if (repoBarSel) {
+    repoBarSel.addEventListener("change", () => {
+      if (repoBarSel.value) {
+        saveCwCockpitPrefs({ default_repo: repoBarSel.value });
+      }
+    });
+  }
+  const engBarSel = document.getElementById("cw-default-engine");
+  if (engBarSel) {
+    engBarSel.addEventListener("change", () => {
+      if (engBarSel.value) {
+        saveCwCockpitPrefs({ default_engine: engBarSel.value });
+      }
+    });
+  }
+  const quickForm = document.getElementById("cw-quick-form");
+  if (quickForm) {
+    quickForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const C = tr().cw || {};
+      const inp = document.getElementById("cw-quick-in");
+      const prompt = (inp && inp.value.trim()) || "";
+      if (!prompt) {
+        if (inp) { try { inp.focus(); } catch (e) {} }
+        return;
+      }
+      const repoSel = document.getElementById("cw-repo-select");
+      const engSel = document.getElementById("cw-default-engine");
+      const btn = document.getElementById("cw-quick-btn");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiPost("/_local/api/collab/dag/batch", {
+          mode: "quick_dispatch",
+          prompt,
+          repo_hint: repoSel ? repoSel.value : "",
+          engine: engSel ? engSel.value : "",
+          auto_run: true
+        });
+        if (inp) inp.value = "";
+        cwBatches = res.batches || cwBatches;
+        cwActiveBatch = res.active_batch || null;
+        cwTasks = res.tasks || [];
+        cwAllTasks = Array.isArray(res.all_tasks) && res.all_tasks.length ? res.all_tasks : cwTasks;
+        cwNeedsInitialFit = true;
+        cwSelectedTaskId = (cwTasks[0] && cwTasks[0].task_id) || "";
+        cwSelectedDetail = null;
+        cwLastDiffSig = "";
+        cwLastVerdictSig = "";
+        lastSig.cwCanvas = "";
+        renderCollabWorkbench();
+        if (cwSelectedTaskId) await loadCollabTaskDetail(cwSelectedTaskId, false);
+        refresh(false);
+        showToast(C.toastQuickDispatched || "Task dispatched to isolated Git worktree");
+      } catch (e) {
+        showToast(t("toastErr", { msg: e.message }));
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && ev.target && ev.target.id === "cw-dr-steer-in") {
+      ev.preventDefault();
+      handleCollabWorkbenchAction("cw-steer-submit", ev.target, tr());
+    }
+  });
+
+  const batchSel = document.getElementById("cw-batch-select");
+  if (batchSel) {
+    batchSel.addEventListener("change", () => {
+      cwSelectedTaskId = "";
+      cwSelectedDetail = null;
+      cwNeedsInitialFit = true;
+      loadCollabDag(true, batchSel.value);
+    });
+  }
+
+  const vp = document.getElementById("cw-viewport");
+  if (vp) {
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let origPanX = 0;
+    let origPanY = 0;
+    vp.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      if (ev.target && ev.target.closest && (ev.target.closest(".cw-node") || ev.target.closest(".cw-hud") || ev.target.closest(".cw-empty-card"))) return;
+      dragging = true;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      origPanX = cwPanX;
+      origPanY = cwPanY;
+      vp.classList.add("is-panning");
+    });
+    window.addEventListener("mousemove", (ev) => {
+      if (!dragging) return;
+      cwPanX = origPanX + (ev.clientX - startX);
+      cwPanY = origPanY + (ev.clientY - startY);
+      applyCwPlaneTransform();
+    });
+    window.addEventListener("mouseup", () => {
+      if (dragging) {
+        dragging = false;
+        vp.classList.remove("is-panning");
+      }
+    });
+    vp.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const delta = ev.deltaY < 0 ? 0.09 : -0.09;
+      cwZoom = Math.min(1.85, Math.max(0.45, cwZoom + delta));
+      applyCwPlaneTransform();
+    }, { passive: false });
+  }
+
+  const resizer = document.getElementById("cw-drawer-resizer");
+  const drawer = document.getElementById("cw-drawer");
+  if (resizer && drawer) {
+    let resizing = false;
+    resizer.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      resizing = true;
+    });
+    window.addEventListener("mousemove", (ev) => {
+      if (!resizing) return;
+      const w = Math.min(780, Math.max(360, window.innerWidth - ev.clientX));
+      drawer.style.width = w + "px";
+    });
+    window.addEventListener("mouseup", () => { resizing = false; });
+  }
+})();
