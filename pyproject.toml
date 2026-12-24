@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gembridge"
-version = "0.13.0"
+version = "0.13.1"
 description = "Remote MCP server (/mcp, OAuth 2.1) + unified local stdio & remote HTTP MCP Hub with multi-device federation and loopback/opt-in LAN console (--ui-lan) bridging cloud AI clients and local repositories."
 readme = "README.md"
 license = "MIT"

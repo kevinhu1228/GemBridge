@@ -18,6 +18,7 @@ from typing import Any
 
 from starlette.requests import Request
 
+from . import rtk_adapter
 from .context import GatewayContext
 from .exec_policy import (
     _decode_bytes,
@@ -91,7 +92,8 @@ def _init_jobs_db(ctx: GatewayContext) -> None:
                 timeout_sec INTEGER NOT NULL,
                 error TEXT DEFAULT '',
                 stdout_total_chars INTEGER DEFAULT 0,
-                stderr_total_chars INTEGER DEFAULT 0
+                stderr_total_chars INTEGER DEFAULT 0,
+                rtk_used INTEGER DEFAULT 0
             )
             """
         )
@@ -100,6 +102,8 @@ def _init_jobs_db(ctx: GatewayContext) -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN stdout_total_chars INTEGER DEFAULT 0")
         if "stderr_total_chars" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN stderr_total_chars INTEGER DEFAULT 0")
+        if "rtk_used" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN rtk_used INTEGER DEFAULT 0")
         conn.execute(
             "UPDATE jobs SET status='failed', error='gateway restarted', finished_at=? WHERE status IN ('queued','running')",
             (time.time(),),
@@ -288,6 +292,8 @@ def _run_job_worker(
     timeout_sec: int,
     base_root: Path | None = None,
     caller_author: str = "",
+    rtk_used: bool = False,
+    fallback_argv: list[str] | None = None,
 ) -> None:
     queue_wait_cap = min(max(30.0, float(timeout_sec)), 300.0)
     queue_deadline = time.monotonic() + queue_wait_cap
@@ -313,144 +319,171 @@ def _run_job_worker(
         row = _db_exec(ctx, "SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
         if not row or row["status"] == "cancelled":
             return
-        kwargs: dict[str, Any] = {
-            "cwd": str(cwd_resolved),
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "bufsize": 0,
-            "env": _safe_subprocess_env(
-                ctx,
-                for_internal_tool=tool in ("session_sync", "wt"),
-                base_root=base_root,
-                caller_author=caller_author,
-            ),
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        else:
-            kwargs["start_new_session"] = True
-        proc = subprocess.Popen(argv, **kwargs)
-        with ctx.jobs_lock:
-            ctx.running_procs[job_id] = proc
-        started_at = time.time()
-        _db_exec(
+        base_job_env = _safe_subprocess_env(
             ctx,
-            "UPDATE jobs SET status='running', pid=?, started_at=? WHERE job_id=?",
-            (proc.pid, started_at, job_id),
+            for_internal_tool=tool in ("session_sync", "wt"),
+            base_root=base_root,
+            caller_author=caller_author,
         )
+        deadline = time.monotonic() + timeout_sec
 
-        buf_lock = threading.Lock()
-        out_buf = bytearray()
-        err_buf = bytearray()
-        buf_state = {
-            "dirty": False,
-            "overflow": False,
-            "out_chars": 0,
-            "err_chars": 0,
-        }
-        max_live_buf = ctx.max_live_job_buf_bytes
-        marker_live = b"\n... [live buffer truncated] ...\n"
+        def _spawn_and_collect(run_argv: list[str], use_rtk_env: bool) -> tuple[subprocess.Popen[bytes], bool, bytes, bytes, bool, int, int]:
+            job_env = rtk_adapter.apply_rtk_safe_env(base_job_env) if use_rtk_env else base_job_env
+            kwargs: dict[str, Any] = {
+                "cwd": str(cwd_resolved),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "bufsize": 0,
+                "env": job_env,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                kwargs["start_new_session"] = True
+            proc_local = subprocess.Popen(run_argv, **kwargs)
+            with ctx.jobs_lock:
+                ctx.running_procs[job_id] = proc_local
+            started_at = time.time()
+            _db_exec(
+                ctx,
+                "UPDATE jobs SET status='running', pid=?, started_at=? WHERE job_id=?",
+                (proc_local.pid, started_at, job_id),
+            )
 
-        def _append_bounded(buf: bytearray, chunk: bytes, count_key: str) -> None:
-            buf_state[count_key] = int(buf_state[count_key]) + len(_decode_bytes(chunk))
-            buf.extend(chunk)
-            if len(buf) > max_live_buf:
-                buf_state["overflow"] = True
-                _trim_bounded_utf8(buf, max_live_buf, marker_live)
+            buf_lock = threading.Lock()
+            out_buf = bytearray()
+            err_buf = bytearray()
+            buf_state = {
+                "dirty": False,
+                "overflow": False,
+                "out_chars": 0,
+                "err_chars": 0,
+            }
+            max_live_buf = ctx.max_live_job_buf_bytes
+            marker_live = b"\n... [live buffer truncated] ...\n"
 
-        def _drain_stream(stream: Any, target_buf: bytearray, count_key: str) -> None:
-            if stream is None:
-                return
-            read_fn = getattr(stream, "read1", stream.read)
-            try:
-                while True:
-                    chunk = read_fn(4096)
-                    if not chunk:
-                        break
-                    with buf_lock:
-                        _append_bounded(target_buf, chunk, count_key)
-                        buf_state["dirty"] = True
-            except Exception:
-                pass
-            finally:
+            def _append_bounded(buf: bytearray, chunk: bytes, count_key: str) -> None:
+                buf_state[count_key] = int(buf_state[count_key]) + len(_decode_bytes(chunk))
+                buf.extend(chunk)
+                if len(buf) > max_live_buf:
+                    buf_state["overflow"] = True
+                    _trim_bounded_utf8(buf, max_live_buf, marker_live)
+
+            def _drain_stream(stream: Any, target_buf: bytearray, count_key: str) -> None:
+                if stream is None:
+                    return
+                read_fn = getattr(stream, "read1", stream.read)
                 try:
-                    stream.close()
+                    while True:
+                        chunk = read_fn(4096)
+                        if not chunk:
+                            break
+                        with buf_lock:
+                            _append_bounded(target_buf, chunk, count_key)
+                            buf_state["dirty"] = True
                 except Exception:
                     pass
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
-        t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf, "out_chars"), daemon=True)
-        t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf, "err_chars"), daemon=True)
-        t_out.start()
-        t_err.start()
+            t_out = threading.Thread(target=_drain_stream, args=(proc_local.stdout, out_buf, "out_chars"), daemon=True)
+            t_err = threading.Thread(target=_drain_stream, args=(proc_local.stderr, err_buf, "err_chars"), daemon=True)
+            t_out.start()
+            t_err.start()
 
-        timed_out = False
-        deadline = time.monotonic() + timeout_sec
-        last_flush = 0.0
+            timed_out_local = False
+            last_flush = 0.0
 
-        def _safe_live_prefix(raw_bytes: bytes) -> bytes:
-            # Flush only up to the last newline (or safe whitespace for huge single lines) while running
-            # so split secret tokens never leak mid-line or shrink stdout_next_offset upon full redaction.
-            if not raw_bytes:
+            def _safe_live_prefix(raw_bytes: bytes) -> bytes:
+                if not raw_bytes:
+                    return b""
+                last_nl = raw_bytes.rfind(b"\n")
+                if last_nl >= 0:
+                    return raw_bytes[: last_nl + 1]
+                if len(raw_bytes) > 4096:
+                    last_ws = max(raw_bytes.rfind(b" "), raw_bytes.rfind(b"\t"))
+                    if last_ws > 0:
+                        return raw_bytes[: last_ws + 1]
                 return b""
-            last_nl = raw_bytes.rfind(b"\n")
-            if last_nl >= 0:
-                return raw_bytes[: last_nl + 1]
-            if len(raw_bytes) > 4096:
-                last_ws = max(raw_bytes.rfind(b" "), raw_bytes.rfind(b"\t"))
-                if last_ws > 0:
-                    return raw_bytes[: last_ws + 1]
-            return b""
 
-        while proc.poll() is None:
-            now_m = time.monotonic()
-            if now_m >= deadline:
-                timed_out = True
-                _kill_proc_tree(proc.pid)
-                break
-            if now_m - last_flush >= 0.5:
-                with buf_lock:
-                    dirty = buf_state["dirty"]
-                    if dirty:
-                        snap_out = _safe_live_prefix(bytes(out_buf))
-                        snap_err = _safe_live_prefix(bytes(err_buf))
-                        overflow = buf_state["overflow"]
-                        live_out_chars = int(buf_state["out_chars"])
-                        live_err_chars = int(buf_state["err_chars"])
-                        buf_state["dirty"] = False
-                if dirty and (snap_out or snap_err):
-                    s_out, t1 = _format_proc_output(ctx, snap_out)
-                    s_err, t2 = _format_proc_output(ctx, snap_err)
-                    if tool == "rg" and s_out:
-                        from .exec_policy import filter_rg_sensitive_output
-                        s_out = filter_rg_sensitive_output(ctx, cwd_resolved, s_out)
-                    eff_out_total = max(len(s_out), live_out_chars if (t1 or overflow) else len(s_out))
-                    eff_err_total = max(len(s_err), live_err_chars if (t2 or overflow) else len(s_err))
-                    _db_exec(
-                        ctx,
-                        "UPDATE jobs SET stdout=?, stderr=?, truncated=?, stdout_total_chars=?, stderr_total_chars=? WHERE job_id=? AND status='running'",
-                        (s_out, s_err, int(t1 or t2 or overflow), eff_out_total, eff_err_total, job_id),
-                    )
-                    last_flush = now_m
-            time.sleep(0.15)
+            while proc_local.poll() is None:
+                now_m = time.monotonic()
+                if now_m >= deadline:
+                    timed_out_local = True
+                    _kill_proc_tree(proc_local.pid)
+                    break
+                if now_m - last_flush >= 0.5:
+                    with buf_lock:
+                        dirty = buf_state["dirty"]
+                        if dirty:
+                            snap_out = _safe_live_prefix(bytes(out_buf))
+                            snap_err = _safe_live_prefix(bytes(err_buf))
+                            overflow = buf_state["overflow"]
+                            live_out_chars = int(buf_state["out_chars"])
+                            live_err_chars = int(buf_state["err_chars"])
+                            buf_state["dirty"] = False
+                    if dirty and (snap_out or snap_err):
+                        s_out, t1 = _format_proc_output(ctx, snap_out)
+                        s_err, t2 = _format_proc_output(ctx, snap_err)
+                        if tool == "rg" and s_out:
+                            from .exec_policy import filter_rg_sensitive_output
+                            s_out = filter_rg_sensitive_output(ctx, cwd_resolved, s_out)
+                        eff_out_total = max(len(s_out), live_out_chars if (t1 or overflow) else len(s_out))
+                        eff_err_total = max(len(s_err), live_err_chars if (t2 or overflow) else len(s_err))
+                        _db_exec(
+                            ctx,
+                            "UPDATE jobs SET stdout=?, stderr=?, truncated=?, stdout_total_chars=?, stderr_total_chars=? WHERE job_id=? AND status='running'",
+                            (s_out, s_err, int(t1 or t2 or overflow), eff_out_total, eff_err_total, job_id),
+                        )
+                        last_flush = now_m
+                time.sleep(0.15)
 
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            _kill_proc_tree(proc.pid)
             try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
+                proc_local.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                _kill_proc_tree(proc_local.pid)
+                try:
+                    proc_local.wait(timeout=2)
+                except Exception:
+                    pass
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
 
-        with buf_lock:
-            final_out_b = bytes(out_buf)
-            final_err_b = bytes(err_buf)
-            overflow_any = buf_state["overflow"]
-            final_out_chars = int(buf_state["out_chars"])
-            final_err_chars = int(buf_state["err_chars"])
+            with buf_lock:
+                return (
+                    proc_local,
+                    timed_out_local,
+                    bytes(out_buf),
+                    bytes(err_buf),
+                    bool(buf_state["overflow"]),
+                    int(buf_state["out_chars"]),
+                    int(buf_state["err_chars"]),
+                )
+
+        proc, timed_out, final_out_b, final_err_b, overflow_any, final_out_chars, final_err_chars = _spawn_and_collect(
+            argv, rtk_used
+        )
+        if (
+            rtk_used
+            and (not timed_out)
+            and fallback_argv is not None
+            and proc.returncode != 0
+            and rtk_adapter.is_rtk_exec_failure(proc.returncode, final_out_b, final_err_b)
+        ):
+            chk_row = _db_exec(ctx, "SELECT status FROM jobs WHERE job_id=?", (job_id,), fetchone=True)
+            if chk_row and chk_row["status"] != "cancelled" and time.monotonic() < deadline:
+                _db_exec(
+                    ctx,
+                    "UPDATE jobs SET rtk_used=0, stdout='', stderr='', truncated=0, stdout_total_chars=0, stderr_total_chars=0 WHERE job_id=?",
+                    (job_id,),
+                )
+                proc, timed_out, final_out_b, final_err_b, overflow_any, final_out_chars, final_err_chars = _spawn_and_collect(
+                    fallback_argv, False
+                )
 
         out_s, tr1 = _format_proc_output(ctx, final_out_b)
         if tool == "rg" and out_s:
@@ -495,6 +528,7 @@ async def _ui_get_job_output(ctx: GatewayContext, job_id: str) -> dict[str, Any]
     if not row:
         return {"ok": False, "error": f"Unknown job_id: {job_id}"}
     raw_args = json.loads(row.pop("args_json", "[]"))
+    row.pop("rtk_used", None)
     row["args"] = [ctx.redact(str(a)) for a in raw_args] if isinstance(raw_args, list) else []
     if row.get("stdout"):
         row["stdout"] = ctx.redact(str(row["stdout"]))[-16000:]

@@ -54,6 +54,7 @@ from ..security import (
     resolve_effective_profile,
     resolve_workspace_path_with_root,
 )
+from .. import rtk_adapter
 from .. import verify_and_compact
 from ..verify_and_compact import MAX_COMPACT_OUTPUT_CHARS
 from ._common import (
@@ -69,7 +70,8 @@ _AUTO_COMPACT_EXEMPT_SHELL_RE = re.compile(
     r"(?:(?:cd|chdir|pushd|set-location)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*)*"
     r"(?:&\s*)?"
     r"(?:"
-    r"git(?:\.exe)?\s+(?:(?:--no-pager|--no-optional-locks|-P|-C[^\s;&|]+|(?:-C|-c)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+))\s+)*(?:diff|show|log|blame|grep|status|ls-files)\b"
+    r"git(?:\.exe)?\s+(?:(?:--no-pager|--no-optional-locks|-P|-C[^\s;&|]+|(?:-C|-c)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+))\s+)*(?:diff|show|blame|grep|status|ls-files)\b"
+    r"|git(?:\.exe)?\s+(?:(?:--no-pager|--no-optional-locks|-P|-C[^\s;&|]+|(?:-C|-c)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+))\s+)*log\b[^\r\n;&|]*\s(?:-p|--patch|-u|--raw|-L\S*)(?:\s|$)"
     r"|gh(?:\.exe)?\s+pr\s+diff\b"
     r"|diff(?:\.exe)?\b"
     r"|rg(?:\.exe)?\b"
@@ -225,8 +227,11 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
         timeout_sec = max(1, min(ctx.max_sync_timeout, int(body.get("timeout_sec", 20))))
         cwd_raw = str(body.get("cwd", "."))
         caller = get_caller_identity(request)
+        explicit_compact = "compact" in body and body.get("compact") is not None
+        explicit_compact_val = _parse_bool_flag(body.get("compact"), False) if explicit_compact else False
+        rtk_bypass = explicit_compact and (not explicit_compact_val)
 
-        def _prep_shell() -> tuple[Any, str, Any, str, list[str], dict[str, str]] | None:
+        def _prep_shell() -> tuple[Any, str, Any, str, list[str], dict[str, str], list[str], dict[str, str], bool] | None:
             cwd_res, rel_c, b_root, r_pref = resolve_workspace_path_with_root(
                 ctx, cwd_raw, must_exist=True, reject_links=True
             )
@@ -237,14 +242,29 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
                     f"Mount {r_pref} is read-only (:ro); shell execution is blocked there",
                     hint=f"Switch {r_pref} to Read-Write (:rw) in /ui -> Workspace to run shell commands inside it.",
                 )
-            cmd_argv = _build_shell_argv(ctx, command)
-            env_sh = _safe_subprocess_env(ctx, for_internal_tool=False, base_root=b_root, caller_author=caller.author)
-            return cwd_res, rel_c, b_root, r_pref, cmd_argv, env_sh
+            raw_cmd_argv = _build_shell_argv(ctx, command)
+            raw_env_sh = _safe_subprocess_env(ctx, for_internal_tool=False, base_root=b_root, caller_author=caller.author)
+            cmd_argv = raw_cmd_argv
+            env_sh = raw_env_sh
+            rtk_used = False
+            if not rtk_bypass:
+                rtk_bin = ctx.runtime.get_rtk_binary()
+                if rtk_bin:
+                    effective_cmd, rtk_used = rtk_adapter.rewrite_shell_command(
+                        rtk_bin,
+                        command,
+                        env=raw_env_sh,
+                        shell_bin=raw_cmd_argv[0],
+                    )
+                    if rtk_used:
+                        cmd_argv = _build_shell_argv(ctx, effective_cmd)
+                        env_sh = rtk_adapter.apply_rtk_safe_env(raw_env_sh)
+            return cwd_res, rel_c, b_root, r_pref, cmd_argv, env_sh, raw_cmd_argv, raw_env_sh, rtk_used
 
         prep_sh = await asyncio.to_thread(_prep_shell)
         if prep_sh is None:
             return _error_json(ctx, 400, "cwd is not a directory")
-        cwd_resolved, rel_cwd, _base_root, _root_prefix, argv, env_shell = prep_sh
+        cwd_resolved, rel_cwd, _base_root, _root_prefix, argv, env_shell, raw_argv_sh, raw_env_shell, rtk_used = prep_sh
 
         t0 = time.monotonic()
         async with _acquire_sync_semaphore(ctx, request):
@@ -256,9 +276,17 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
                 timeout_sec,
                 max_buf_bytes=ctx.max_sync_proc_buf_bytes,
             )
+            if rtk_used and rc != 0 and rtk_adapter.is_rtk_exec_failure(rc, out_b, err_b):
+                rtk_used = False
+                rc, out_b, err_b = await asyncio.to_thread(
+                    _run_sync_proc,
+                    raw_argv_sh,
+                    cwd_resolved,
+                    raw_env_shell,
+                    timeout_sec,
+                    max_buf_bytes=ctx.max_sync_proc_buf_bytes,
+                )
         elapsed = round(time.monotonic() - t0, 2)
-        explicit_compact = "compact" in body and body.get("compact") is not None
-        explicit_compact_val = _parse_bool_flag(body.get("compact"), False) if explicit_compact else False
         raw_max_compact_chars = body.get("max_compact_chars")
 
         def _postprocess_shell() -> tuple[dict[str, Any], list[str]]:
@@ -266,15 +294,21 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
             err_s, tr2 = _format_proc_output(ctx, err_b)
             raw_total_chars = len(out_s) + len(err_s)
             auto_compacted = False
-            if explicit_compact:
+            medium_noise_auto = False
+            if rtk_used:
+                compact_flag = False
+            elif explicit_compact:
                 compact_flag = explicit_compact_val
-            elif (
-                ctx.runtime.is_auto_compact_enabled()
-                and raw_total_chars > _AUTO_COMPACT_THRESHOLD_CHARS
-                and not _AUTO_COMPACT_EXEMPT_SHELL_RE.match(command)
-            ):
-                compact_flag = True
-                auto_compacted = True
+            elif ctx.runtime.is_auto_compact_enabled() and not _AUTO_COMPACT_EXEMPT_SHELL_RE.match(command):
+                if raw_total_chars > _AUTO_COMPACT_THRESHOLD_CHARS:
+                    compact_flag = True
+                    auto_compacted = True
+                elif verify_and_compact.is_medium_noise_auto_compact_candidate("shell", command, out_s, err_s):
+                    compact_flag = True
+                    auto_compacted = True
+                    medium_noise_auto = True
+                else:
+                    compact_flag = False
             else:
                 compact_flag = False
             resp_local: dict[str, Any] = {
@@ -286,26 +320,33 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
                 "stdout": out_s,
                 "stderr": err_s,
             }
+            if rtk_used:
+                resp_local["compacted"] = True
+                resp_local["framework"] = "rtk"
+                resp_local["rtk_compacted"] = True
             if compact_flag:
                 default_mc = 6000 if auto_compacted else MAX_COMPACT_OUTPUT_CHARS
                 max_c = max(300, min(16000, int(raw_max_compact_chars or default_mc)))
                 comp = _compact_command_output(out_s, err_s, tool="shell", exit_code=rc, max_chars=max_c)
-                summary_text = comp["summary"]
-                if auto_compacted and comp["compacted"]:
-                    summary_text = (
-                        f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
-                        "rerun with compact=false for full output]"
+                if (not medium_noise_auto) or (
+                    comp["compacted"] and comp["saved_pct"] >= verify_and_compact.MEDIUM_NOISE_MIN_SAVED_PCT
+                ):
+                    summary_text = comp["summary"]
+                    if auto_compacted and comp["compacted"]:
+                        summary_text = (
+                            f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
+                            "rerun with compact=false for full output]"
+                        )
+                    resp_local["stdout"] = summary_text
+                    resp_local["stderr"] = _preserved_compact_stderr(
+                        out_s, err_s, exit_code=rc, max_chars=max_c
                     )
-                resp_local["stdout"] = summary_text
-                resp_local["stderr"] = _preserved_compact_stderr(
-                    out_s, err_s, exit_code=rc, max_chars=max_c
-                )
-                resp_local["compacted"] = comp["compacted"]
-                resp_local["framework"] = comp["framework"]
-                resp_local["saved_pct"] = comp["saved_pct"]
-                resp_local["original_chars"] = comp["original_chars"]
-                if auto_compacted:
-                    resp_local["auto_compacted"] = True
+                    resp_local["compacted"] = comp["compacted"]
+                    resp_local["framework"] = comp["framework"]
+                    resp_local["saved_pct"] = comp["saved_pct"]
+                    resp_local["original_chars"] = comp["original_chars"]
+                    if auto_compacted:
+                        resp_local["auto_compacted"] = True
             if rc != 0:
                 fail_hint = verify_and_compact.infer_exec_failure_hint("shell", rc, out_s, err_s)
                 if fail_hint:
@@ -377,8 +418,11 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
         timeout_sec = max(1, min(ctx.max_sync_timeout, int(body.get("timeout_sec", 20))))
         cwd_raw = str(body.get("cwd", "."))
         caller = get_caller_identity(request)
+        explicit_compact = "compact" in body and body.get("compact") is not None
+        explicit_compact_val = _parse_bool_flag(body.get("compact"), False) if explicit_compact else False
+        rtk_bypass = explicit_compact and (not explicit_compact_val)
 
-        def _prep_exec() -> tuple[list[str], Any, str, dict[str, str], Any] | None:
+        def _prep_exec() -> tuple[list[str], Any, str, dict[str, str], Any, list[str], dict[str, str], bool] | None:
             cwd_res, _rel_c, b_root, r_pref = resolve_workspace_path_with_root(
                 ctx, cwd_raw, must_exist=True
             )
@@ -389,7 +433,7 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
                     f"Mount {r_pref} is read-only (:ro); mutating tool '{tool}' is blocked there",
                     hint=f"Switch {r_pref} to Read-Write (:rw) in /ui -> Workspace to run '{tool}' inside it.",
                 )
-            cmd_argv, eff_cwd, eff_root = _build_allowlisted_argv(
+            raw_cmd_argv, eff_cwd, eff_root = _build_allowlisted_argv(
                 ctx,
                 tool,
                 args,
@@ -399,44 +443,64 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
                 effective_profile=eff_profile,
             )
             rel_e = _format_display_rel(ctx, eff_cwd)
-            env_e = _safe_subprocess_env(
+            raw_env_e = _safe_subprocess_env(
                 ctx,
                 for_internal_tool=tool in ("session_sync", "wt"),
                 base_root=eff_root,
                 caller_author=caller.author,
             )
-            r_merge = extract_wt_merge_repo_from_argv(cmd_argv) if tool == "wt" else None
-            return cmd_argv, eff_cwd, rel_e, env_e, r_merge
+            r_merge = extract_wt_merge_repo_from_argv(raw_cmd_argv) if tool == "wt" else None
+            cmd_argv = raw_cmd_argv
+            env_e = raw_env_e
+            rtk_used = False
+            if not rtk_bypass:
+                rtk_bin = ctx.runtime.get_rtk_binary()
+                if rtk_bin:
+                    if tool == "shell" and len(args) == 1:
+                        rewritten_cmd, rtk_used = rtk_adapter.rewrite_shell_command(
+                            rtk_bin,
+                            args[0],
+                            env=raw_env_e,
+                            shell_bin=raw_cmd_argv[0],
+                        )
+                        if rtk_used:
+                            cmd_argv = _build_shell_argv(ctx, rewritten_cmd)
+                    else:
+                        cmd_argv, rtk_used = rtk_adapter.wrap_allowlisted_argv(rtk_bin, tool, raw_cmd_argv, args)
+                    if rtk_used:
+                        env_e = rtk_adapter.apply_rtk_safe_env(raw_env_e)
+            return cmd_argv, eff_cwd, rel_e, env_e, r_merge, raw_cmd_argv, raw_env_e, rtk_used
 
         prep_ex = await asyncio.to_thread(_prep_exec)
         if prep_ex is None:
             return _error_json(ctx, 400, "cwd is not a directory")
-        argv, effective_cwd, rel_eff, env_exec, repo_merge = prep_ex
+        argv, effective_cwd, rel_eff, env_exec, repo_merge, raw_argv_ex, raw_env_exec, rtk_used = prep_ex
 
-        def _run_exec_sync() -> tuple[int, bytes, bytes]:
+        def _run_exec_sync(run_argv: list[str], run_env: dict[str, str]) -> tuple[int, bytes, bytes]:
             if repo_merge is not None:
                 with get_repo_merge_lock(ctx, repo_merge):
                     return _run_sync_proc(
-                        argv,
+                        run_argv,
                         effective_cwd,
-                        env_exec,
+                        run_env,
                         timeout_sec,
                         max_buf_bytes=ctx.max_sync_proc_buf_bytes,
                     )
             return _run_sync_proc(
-                argv,
+                run_argv,
                 effective_cwd,
-                env_exec,
+                run_env,
                 timeout_sec,
                 max_buf_bytes=ctx.max_sync_proc_buf_bytes,
             )
 
         t0 = time.monotonic()
         async with _acquire_sync_semaphore(ctx, request):
-            rc, out_b, err_b = await asyncio.to_thread(_run_exec_sync)
+            rc, out_b, err_b = await asyncio.to_thread(_run_exec_sync, argv, env_exec)
+            if rtk_used and rc != 0 and rtk_adapter.is_rtk_exec_failure(rc, out_b, err_b):
+                rtk_used = False
+                rc, out_b, err_b = await asyncio.to_thread(_run_exec_sync, raw_argv_ex, raw_env_exec)
         elapsed = round(time.monotonic() - t0, 2)
-        explicit_compact = "compact" in body and body.get("compact") is not None
-        explicit_compact_val = _parse_bool_flag(body.get("compact"), False) if explicit_compact else False
         raw_max_compact_chars = body.get("max_compact_chars")
 
         def _postprocess_exec() -> tuple[dict[str, Any], list[str]]:
@@ -444,32 +508,32 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
             if tool == "rg" and out_s:
                 out_s = filter_rg_sensitive_output(ctx, effective_cwd, out_s)
             err_s, tr2 = _format_proc_output(ctx, err_b)
-            _EXEMPT_GIT_SUBS = frozenset({"diff", "show", "log", "blame", "grep", "status", "ls-files"})
-            _git_sub = ""
-            if tool == "git":
-                i_g = 0
-                while i_g < len(args):
-                    tok_g = str(args[i_g]).strip()
-                    if tok_g in ("-C", "-c") and i_g + 1 < len(args):
-                        i_g += 2
-                        continue
-                    if tok_g.startswith("-"):
-                        i_g += 1
-                        continue
-                    _git_sub = tok_g.lower()
-                    break
-            exempt_exec = (tool == "rg") or (tool == "git" and _git_sub in _EXEMPT_GIT_SUBS)
+            _EXEMPT_GIT_SUBS = frozenset({"diff", "show", "blame", "grep", "status", "ls-files"})
+            _git_sub = rtk_adapter.extract_git_subcommand(args) if tool == "git" else ""
+            _git_log_has_patch = _git_sub == "log" and any(
+                str(a).strip().lower() in ("-p", "--patch", "-u", "--raw") or str(a).strip().startswith("-L")
+                for a in args
+            )
+            exempt_exec = (tool == "rg") or (tool == "git" and (_git_sub in _EXEMPT_GIT_SUBS or _git_log_has_patch))
             raw_total_chars = len(out_s) + len(err_s)
             auto_compacted = False
-            if explicit_compact:
+            medium_noise_auto = False
+            if rtk_used:
+                compact_flag = False
+            elif explicit_compact:
                 compact_flag = explicit_compact_val
-            elif (
-                (not exempt_exec)
-                and ctx.runtime.is_auto_compact_enabled()
-                and raw_total_chars > _AUTO_COMPACT_THRESHOLD_CHARS
-            ):
-                compact_flag = True
-                auto_compacted = True
+            elif (not exempt_exec) and ctx.runtime.is_auto_compact_enabled():
+                if raw_total_chars > _AUTO_COMPACT_THRESHOLD_CHARS:
+                    compact_flag = True
+                    auto_compacted = True
+                elif verify_and_compact.is_medium_noise_auto_compact_candidate(
+                    tool, args[0] if (tool == "shell" and len(args) == 1) else args, out_s, err_s
+                ):
+                    compact_flag = True
+                    auto_compacted = True
+                    medium_noise_auto = True
+                else:
+                    compact_flag = False
             else:
                 compact_flag = False
             resp_local: dict[str, Any] = {
@@ -482,26 +546,33 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
                 "stdout": out_s,
                 "stderr": err_s,
             }
+            if rtk_used:
+                resp_local["compacted"] = True
+                resp_local["framework"] = "rtk"
+                resp_local["rtk_compacted"] = True
             if compact_flag:
                 default_mc = 6000 if auto_compacted else MAX_COMPACT_OUTPUT_CHARS
                 max_c = max(300, min(16000, int(raw_max_compact_chars or default_mc)))
                 comp = _compact_command_output(out_s, err_s, tool=tool, exit_code=rc, max_chars=max_c)
-                summary_text = comp["summary"]
-                if auto_compacted and comp["compacted"]:
-                    summary_text = (
-                        f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
-                        "rerun with compact=false for full output]"
+                if (not medium_noise_auto) or (
+                    comp["compacted"] and comp["saved_pct"] >= verify_and_compact.MEDIUM_NOISE_MIN_SAVED_PCT
+                ):
+                    summary_text = comp["summary"]
+                    if auto_compacted and comp["compacted"]:
+                        summary_text = (
+                            f"{summary_text}\n[auto-compacted: {comp['original_chars']} -> {comp['compacted_chars']} chars; "
+                            "rerun with compact=false for full output]"
+                        )
+                    resp_local["stdout"] = summary_text
+                    resp_local["stderr"] = _preserved_compact_stderr(
+                        out_s, err_s, exit_code=rc, max_chars=max_c
                     )
-                resp_local["stdout"] = summary_text
-                resp_local["stderr"] = _preserved_compact_stderr(
-                    out_s, err_s, exit_code=rc, max_chars=max_c
-                )
-                resp_local["compacted"] = comp["compacted"]
-                resp_local["framework"] = comp["framework"]
-                resp_local["saved_pct"] = comp["saved_pct"]
-                resp_local["original_chars"] = comp["original_chars"]
-                if auto_compacted:
-                    resp_local["auto_compacted"] = True
+                    resp_local["compacted"] = comp["compacted"]
+                    resp_local["framework"] = comp["framework"]
+                    resp_local["saved_pct"] = comp["saved_pct"]
+                    resp_local["original_chars"] = comp["original_chars"]
+                    if auto_compacted:
+                        resp_local["auto_compacted"] = True
             if rc != 0:
                 fail_hint = verify_and_compact.infer_exec_failure_hint(tool, rc, out_s, err_s)
                 if fail_hint:
@@ -597,7 +668,35 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
             root_prefix=root_prefix,
             effective_profile=eff_profile,
         )
+        raw_job_argv = list(argv)
         rel_eff = _format_display_rel(ctx, effective_cwd)
+        caller = get_caller_identity(request)
+        job_explicit_compact = "compact" in body and body.get("compact") is not None
+        job_rtk_bypass = job_explicit_compact and (not _parse_bool_flag(body.get("compact"), False))
+        job_rtk_used = False
+        if not job_rtk_bypass:
+            rtk_bin_job = ctx.runtime.get_rtk_binary()
+            if rtk_bin_job:
+                if tool == "shell" and len(args) == 1:
+                    def _prep_job_rtk_shell() -> tuple[str, bool]:
+                        safe_jenv = _safe_subprocess_env(
+                            ctx,
+                            for_internal_tool=False,
+                            base_root=effective_root,
+                            caller_author=caller.author,
+                        )
+                        return rtk_adapter.rewrite_shell_command(
+                            rtk_bin_job,
+                            args[0],
+                            env=safe_jenv,
+                            shell_bin=raw_job_argv[0],
+                        )
+
+                    rewritten_jcmd, job_rtk_used = await asyncio.to_thread(_prep_job_rtk_shell)
+                    if job_rtk_used:
+                        argv = _build_shell_argv(ctx, rewritten_jcmd)
+                else:
+                    argv, job_rtk_used = rtk_adapter.wrap_allowlisted_argv(rtk_bin_job, tool, raw_job_argv, args)
 
         q_row = await asyncio.to_thread(
             _db_exec,
@@ -620,13 +719,22 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
         await asyncio.to_thread(
             _db_exec,
             ctx,
-            "INSERT INTO jobs (job_id, tool, args_json, cwd, status, created_at, timeout_sec) VALUES (?,?,?,?,?,?,?)",
-            (job_id, tool, json.dumps(redacted_args, ensure_ascii=False), rel_eff, "queued", time.time(), timeout_sec),
+            "INSERT INTO jobs (job_id, tool, args_json, cwd, status, created_at, timeout_sec, rtk_used) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                job_id,
+                tool,
+                json.dumps(redacted_args, ensure_ascii=False),
+                rel_eff,
+                "queued",
+                time.time(),
+                timeout_sec,
+                1 if job_rtk_used else 0,
+            ),
         )
         _get_or_create_job_event(ctx, job_id)
         await asyncio.to_thread(_prune_old_jobs, ctx)
-        caller = get_caller_identity(request)
-        repo_merge_job = extract_wt_merge_repo_from_argv(argv) if tool == "wt" else None
+        repo_merge_job = extract_wt_merge_repo_from_argv(raw_job_argv) if tool == "wt" else None
+        fb_job_argv = raw_job_argv if job_rtk_used else None
 
         def _job_worker_entry() -> None:
             if repo_merge_job is not None:
@@ -640,6 +748,8 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
                         timeout_sec,
                         effective_root,
                         caller_author=caller.author,
+                        rtk_used=job_rtk_used,
+                        fallback_argv=fb_job_argv,
                     )
             else:
                 _run_job_worker(
@@ -651,6 +761,8 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
                     timeout_sec,
                     effective_root,
                     caller_author=caller.author,
+                    rtk_used=job_rtk_used,
+                    fallback_argv=fb_job_argv,
                 )
 
         threading.Thread(target=_job_worker_entry, daemon=True).start()
@@ -676,6 +788,7 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
                     row["error"] = ctx.redact(str(row["error"]))
                 row["truncated"] = bool(row["truncated"])
                 row["running_live"] = row["status"] == "running"
+                row_rtk_used = bool(row.pop("rtk_used", 0))
                 out_s_val = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
                 err_s_val = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
                 out_total = max(len(out_s_val), int(row.pop("stdout_total_chars", 0) or 0))
@@ -687,7 +800,11 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> Response:
                 if row.get("started_at"):
                     row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
                 done = row["status"] not in ("queued", "running")
-                if done and _parse_bool_flag(body.get("compact"), False):
+                if done and row_rtk_used:
+                    row["compacted"] = True
+                    row["framework"] = "rtk"
+                    row["rtk_compacted"] = True
+                elif done and _parse_bool_flag(body.get("compact"), False):
                     max_c = max(300, min(16000, int(body.get("max_compact_chars", MAX_COMPACT_OUTPUT_CHARS) or MAX_COMPACT_OUTPUT_CHARS)))
                     comp = _compact_command_output(
                         out_s_val,
@@ -846,6 +963,7 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> Response:
         row["error"] = ctx.redact(str(row["error"]))
     row["truncated"] = bool(row["truncated"])
     row["running_live"] = row["status"] == "running"
+    row_rtk_used = bool(row.pop("rtk_used", 0))
 
     full_stdout = row.get("stdout") if isinstance(row.get("stdout"), str) else ""
     full_stderr = row.get("stderr") if isinstance(row.get("stderr"), str) else ""
@@ -889,7 +1007,11 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> Response:
     if row["started_at"]:
         row["elapsed_sec"] = round((row["finished_at"] or time.time()) - row["started_at"], 2)
     compact_q = _parse_bool_flag(request.query_params.get("compact"), False)
-    if compact_q and row["status"] not in ("queued", "running") and stdout_offset is None and stderr_offset is None:
+    if row_rtk_used and row["status"] not in ("queued", "running") and stdout_offset is None and stderr_offset is None:
+        row["compacted"] = True
+        row["framework"] = "rtk"
+        row["rtk_compacted"] = True
+    elif compact_q and row["status"] not in ("queued", "running") and stdout_offset is None and stderr_offset is None:
         max_c_raw = request.query_params.get("max_compact_chars", "").strip()
         try:
             max_c = max(300, min(16000, int(max_c_raw))) if max_c_raw else MAX_COMPACT_OUTPUT_CHARS

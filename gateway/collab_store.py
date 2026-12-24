@@ -1701,6 +1701,72 @@ class CollabStore:
                 if 0.0 < (float(lse["lease_until"]) - now) <= LEASE_EXPIRING_SOON_SEC
             )
 
+            dag_summary: dict[str, Any] = {
+                "queued_count": 0,
+                "running_count": 0,
+                "review_count": 0,
+                "pending_approval_count": 0,
+                "active_tasks": [],
+            }
+            try:
+                dag_where = "t.status != 'accepted'"
+                dag_params: list[Any] = []
+                if norm_scope:
+                    dag_where += " AND b.scope = ?"
+                    dag_params.append(norm_scope)
+                cnt_rows = conn.execute(
+                    f"""
+                    SELECT t.status, COUNT(*) AS cnt
+                    FROM collab_dag_tasks t
+                    JOIN collab_dag_batches b ON b.batch_id = t.batch_id
+                    WHERE {dag_where}
+                    GROUP BY t.status
+                    """,
+                    tuple(dag_params),
+                ).fetchall()
+                for cr in cnt_rows:
+                    st_k = str(cr["status"])
+                    c_v = int(cr["cnt"])
+                    if st_k == "queued":
+                        dag_summary["queued_count"] = c_v
+                    elif st_k in ("running", "waiting_input"):
+                        dag_summary["running_count"] += c_v
+                    elif st_k == "review":
+                        dag_summary["review_count"] = c_v
+                    elif st_k == "pending_approval":
+                        dag_summary["pending_approval_count"] = c_v
+
+                act_dag_rows = conn.execute(
+                    f"""
+                    SELECT t.task_id, t.batch_id, t.title, t.status, t.assigned_agent,
+                           t.claimed_by, t.summary, t.evidence_json, t.updated_at
+                    FROM collab_dag_tasks t
+                    JOIN collab_dag_batches b ON b.batch_id = t.batch_id
+                    WHERE {dag_where}
+                    ORDER BY t.updated_at DESC
+                    LIMIT 8
+                    """,
+                    tuple(dag_params),
+                ).fetchall()
+                for dr in act_dag_rows:
+                    ev_d = json.loads(dr["evidence_json"] or "{}")
+                    ai_r = ev_d.get("ai_review") if isinstance(ev_d, dict) else None
+                    dag_summary["active_tasks"].append(
+                        {
+                            "task_id": str(dr["task_id"]),
+                            "batch_id": str(dr["batch_id"]),
+                            "title": str(dr["title"]),
+                            "status": str(dr["status"]),
+                            "assigned_agent": str(dr["assigned_agent"]),
+                            "claimed_by": str(dr["claimed_by"]),
+                            "summary": str(dr["summary"])[:240],
+                            "ai_verdict": str(ai_r.get("verdict") or "") if isinstance(ai_r, dict) else "",
+                            "updated_at": float(dr["updated_at"]),
+                        }
+                    )
+            except sqlite3.OperationalError:
+                pass
+
             return {
                 "generated_at": round(now, 3),
                 "latest_handoff_age_sec": latest_handoff_age_sec,
@@ -1716,6 +1782,7 @@ class CollabStore:
                 "recent_posts": [self._post_row_to_dict(r) for r in recent_rows],
                 "recent_activity": recent_activity,
                 "active_leases": active_leases,
+                "dag_summary": dag_summary,
                 "max_seq": max_seq,
                 "trust_note": UNTRUSTED_COLLAB_NOTE,
             }

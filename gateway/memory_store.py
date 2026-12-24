@@ -194,6 +194,9 @@ def normalize_scope(raw_scope: str | None, allow_empty: bool = False) -> str:
     else:
         top_dir = parts[0]
 
+    # Normalize spaces in directory/project names (e.g. "deepseek 破甲" -> "deepseek_破甲")
+    top_dir = re.sub(r"[ \u00a0\u3000]+", "_", top_dir.strip())
+
     top_low = top_dir.lower()
     if top_low in ("all", "*"):
         if allow_empty and not had_project_prefix:

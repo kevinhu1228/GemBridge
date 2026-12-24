@@ -869,6 +869,7 @@ __CONSOLE_CSS__
               <span class="cw-ctl-lbl" id="cw-repo-bar-lbl">Project</span>
               <select class="select cw-repo-select" id="cw-repo-select" aria-label="Target Git repository"></select>
               <button type="button" class="btn btn-xs" id="cw-btn-browse-repo" data-action="open-folder" data-target="collab-repo">Change...</button>
+              <span class="cw-dirty-pill" id="cw-repo-dirty-pill" hidden></span>
             </div>
             <div class="cw-ctl-group">
               <span class="cw-ctl-lbl" id="cw-engine-bar-lbl">Worker</span>
@@ -986,6 +987,12 @@ __CONSOLE_CSS__
                 <span class="cw-rw-lbl" id="cw-dr-rw-lbl">Latest instruction:</span>
                 <span id="cw-dr-rw-text"></span>
               </div>
+
+              <div class="cw-sync-banner" id="cw-dr-sync-box" hidden></div>
+
+              <div class="cw-conflict-card" id="cw-dr-conflict-box" hidden></div>
+
+              <div class="cw-stage-card" id="cw-dr-stage-card" hidden></div>
 
               <details class="cw-runner-box" id="cw-dr-runner-box" hidden open>
                 <summary class="cw-runner-head">

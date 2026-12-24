@@ -97,6 +97,9 @@ let cwLastDiffSig = "";
 let cwLastVerdictSig = "";
 let cwJudgingTaskId = "";
 let cwJudgingTasks = [];
+let cwJudgingMap = {};
+let cwActiveRepoDirty = null;
+let cwLastFetchAt = 0;
 let cwCollabToolsetEnabled = true;
 try {
   cwGuideDismissed = localStorage.getItem("gembridge-cw-guide-dismissed") === "1";
@@ -2702,7 +2705,7 @@ function renderActiveView(d) {
 
 function render(d) {
   latestData = d;
-  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.13.0";
+  const fallbackVer = (typeof DEFAULT_VERSION === "string" && DEFAULT_VERSION) ? DEFAULT_VERSION : "0.13.1";
   const fullVer = "v" + (d.version || fallbackVer);
   const shortVer = fullVer.split("-")[0];
   const verEl = document.getElementById("rail-ver");
@@ -5573,6 +5576,12 @@ setInterval(() => {
   if (uiLocked || document.hidden || document.querySelector("dialog[open]")) return;
   tickLeaseCountdowns();
 }, 2000);
+setInterval(() => {
+  if (uiLocked || document.hidden) return;
+  if (typeof tickCollabLiveClocks === "function") {
+    tickCollabLiveClocks();
+  }
+}, 1000);
 
 /* ==========================================================================
    Multi-Agent Interactive DAG Collaboration Workbench Controller (v0.13.0)
@@ -5647,9 +5656,98 @@ function applyCollabWorkbenchLabels(L) {
   setText("crd-submit", C.reworkSubmitBtn || "Send back (R+1)");
 }
 
+function cwFmt(tmpl, vars) {
+  return String(tmpl || "").replace(/\{([A-Za-z0-9_]+)\}/g, (_, k) =>
+    (vars && vars[k] !== undefined && vars[k] !== null) ? String(vars[k]) : ("{" + k + "}")
+  );
+}
+
+function cwLiveElapsedSec(startedAtSec, fallbackSec) {
+  const s = Number(startedAtSec) || 0;
+  if (s > 1e8) {
+    return Math.max(0, Math.round(Date.now() / 1000 - s));
+  }
+  return Math.max(0, Math.round(Number(fallbackSec) || 0));
+}
+
+function cwGetLivePhaseInfo(tk) {
+  if (!tk) return null;
+  const r = tk.runner;
+  if (r && (r.status === "starting" || r.status === "running" || r.status === "verifying" || r.status === "reviewing")) {
+    const rawPhase = String(r.phase || "").trim();
+    const phase = rawPhase || (
+      r.status === "starting" ? "worktree_prep" : (
+        r.status === "verifying" ? "verifying" : (
+          r.status === "reviewing" ? "judging" : "worker_running"
+        )
+      )
+    );
+    return {
+      phase,
+      status: r.status,
+      startedAt: Number(r.started_at) || 0,
+      phaseStartedAt: Number(r.phase_started_at) || Number(r.started_at) || 0,
+      elapsedSec: Number(r.elapsed_sec) || 0,
+      phaseElapsedSec: Number(r.phase_elapsed_sec) || Number(r.elapsed_sec) || 0,
+      detail: String(r.phase_detail || ""),
+      engineLabel: r.engine_label || cwAgentDisplayName(r.engine)
+    };
+  }
+  const tid = tk.task_id;
+  const jm = (tid && cwJudgingMap && cwJudgingMap[tid]) || null;
+  if (tid && ((cwJudgingTaskId === tid) || cwJudgingTasks.includes(tid) || jm)) {
+    const pStart = jm ? (Number(jm.phase_started_at) || 0) : 0;
+    const pEl = jm ? (Number(jm.phase_elapsed_sec) || 0) : 0;
+    return {
+      phase: "judging",
+      status: "reviewing",
+      startedAt: pStart,
+      phaseStartedAt: pStart,
+      elapsedSec: pEl,
+      phaseElapsedSec: pEl,
+      detail: String((jm && jm.phase_detail) || ""),
+      engineLabel: String((jm && jm.reviewer_label) || "AI Judge")
+    };
+  }
+  return null;
+}
+
+function cwPhaseShortLabel(phase) {
+  const C = tr().cw || {};
+  if (phase === "worktree_prep") return C.phasePrep || "Preparing safe copy";
+  if (phase === "verifying") return C.phaseVerify || "Running tests";
+  if (phase === "self_healing") return C.phaseSelfHeal || "Auto-fixing";
+  if (phase === "judging") return C.phaseJudge || "AI Judge auditing";
+  return C.phaseWorker || "AI editing";
+}
+
+function cwHasAnyActiveTask() {
+  const pool = cwAllTasks.length ? cwAllTasks : cwTasks;
+  if (cwJudgingTaskId || cwJudgingTasks.length > 0) return true;
+  return pool.some(t => cwIsActivelyRunning(t));
+}
+
+function tickCollabLiveClocks() {
+  if (currentView === "collab") {
+    const nodes = document.querySelectorAll("[data-cw-live-start]");
+    nodes.forEach(el => {
+      const startSec = Number(el.getAttribute("data-cw-live-start")) || 0;
+      const fbSec = Number(el.getAttribute("data-cw-live-fallback")) || 0;
+      const prefix = el.getAttribute("data-cw-live-prefix") || "";
+      const sec = cwLiveElapsedSec(startSec, fbSec);
+      el.textContent = prefix ? (prefix + " · " + sec + "s") : (sec + "s");
+    });
+  }
+  if (!cwLoading && cwHasAnyActiveTask() && (Date.now() - cwLastFetchAt) >= 3000) {
+    loadCollabDag(false);
+    if (cwSelectedTaskId && currentView === "collab") {
+      loadCollabTaskDetail(cwSelectedTaskId, false);
+    }
+  }
+}
+
 function cwIsActivelyRunning(tk) {
-  const r = tk && tk.runner;
-  return !!(r && (r.status === "running" || r.status === "starting" || r.status === "verifying" || r.status === "reviewing"));
+  return !!cwGetLivePhaseInfo(tk);
 }
 
 function cwEffectiveStatus(tk) {
@@ -5663,9 +5761,10 @@ function cwEffectiveStatus(tk) {
 
 function cwStatusLabel(st, tk) {
   const C = (tr().cw && tr().cw.statuses) || {};
-  if (tk && cwIsActivelyRunning(tk)) {
-    const sec = (tk.runner && tk.runner.elapsed_sec) ? (" " + tk.runner.elapsed_sec + "s") : "";
-    return (C.running || "Editing") + sec;
+  const pInfo = tk ? cwGetLivePhaseInfo(tk) : null;
+  if (pInfo) {
+    const sec = cwLiveElapsedSec(pInfo.startedAt || pInfo.phaseStartedAt, pInfo.elapsedSec);
+    return cwPhaseShortLabel(pInfo.phase) + " · " + sec + "s";
   }
   if (tk && tk.status === "running" && !cwIsActivelyRunning(tk) && !(Number(tk.changed_count) > 0)) {
     return C.paused_ready || C.queued || "Ready to start";
@@ -5681,6 +5780,13 @@ function cwStatusLabel(st, tk) {
     accepted: C.accepted || "Merged"
   };
   return map[st] || st;
+}
+
+function cwStatusLiveAttrs(tk) {
+  const pInfo = tk ? cwGetLivePhaseInfo(tk) : null;
+  if (!pInfo) return "";
+  const stEpoch = pInfo.startedAt || pInfo.phaseStartedAt || 0;
+  return ' data-cw-live-start="' + esc(stEpoch) + '" data-cw-live-fallback="' + esc(pInfo.elapsedSec || 0) + '" data-cw-live-prefix="' + esc(cwPhaseShortLabel(pInfo.phase)) + '"';
 }
 
 function cwAgentDisplayName(ag) {
@@ -5765,6 +5871,9 @@ async function saveCwCockpitPrefs(partial) {
     });
     if (res.prefs) cwPrefs = res.prefs;
     if (Array.isArray(res.repos)) cwRepos = res.repos;
+    if (res.active_repo_dirty && typeof res.active_repo_dirty === "object") {
+      cwActiveRepoDirty = res.active_repo_dirty;
+    }
     lastSig.cwCanvas = "";
     renderCollabWorkbench();
     return res;
@@ -5805,10 +5914,13 @@ async function loadCollabDag(showToastErr, explicitBatchId) {
     cwTasks = Array.isArray(data.tasks) ? data.tasks : [];
     cwAllTasks = Array.isArray(data.all_tasks) && data.all_tasks.length ? data.all_tasks : cwTasks;
     cwRepos = Array.isArray(data.repos) ? data.repos : [];
+    cwActiveRepoDirty = (data.active_repo_dirty && typeof data.active_repo_dirty === "object") ? data.active_repo_dirty : null;
     cwAgents = Array.isArray(data.agents) ? data.agents : [];
     cwRunners = Array.isArray(data.runners) ? data.runners : [];
     cwJudgingTasks = Array.isArray(data.judging_tasks) ? data.judging_tasks : [];
+    cwJudgingMap = (data.judging_map && typeof data.judging_map === "object") ? data.judging_map : {};
     cwCollabToolsetEnabled = data.collab_toolset_enabled !== false;
+    cwLastFetchAt = Date.now();
     if (data.prefs && typeof data.prefs === "object") {
       cwPrefs = data.prefs;
     }
@@ -5970,6 +6082,24 @@ function renderCollabWorkbench() {
 
   populateCwRepoSelect(document.getElementById("cw-repo-select"), cwPrefs && cwPrefs.default_repo);
   populateCwEngineSelect(document.getElementById("cw-default-engine"), cwPrefs && cwPrefs.default_engine);
+  const dirtyPillEl = document.getElementById("cw-repo-dirty-pill");
+  if (dirtyPillEl) {
+    const repoSelEl = document.getElementById("cw-repo-select");
+    const isDemoSel = repoSelEl && repoSelEl.value === "_demo";
+    if (!isDemoSel && cwActiveRepoDirty && cwActiveRepoDirty.is_dirty && Number(cwActiveRepoDirty.dirty_count) > 0) {
+      dirtyPillEl.hidden = false;
+      dirtyPillEl.textContent = cwFmt(
+        C.dirtyRepoPill || "{count} uncommitted local file(s) (auto-synced to safe copy)",
+        { count: cwActiveRepoDirty.dirty_count }
+      );
+      const dFiles = Array.isArray(cwActiveRepoDirty.dirty_files) ? cwActiveRepoDirty.dirty_files : [];
+      dirtyPillEl.title = dFiles.slice(0, 10).join("\n");
+    } else {
+      dirtyPillEl.hidden = true;
+      dirtyPillEl.textContent = "";
+      dirtyPillEl.title = "";
+    }
+  }
   const autoChatSw = document.getElementById("cw-autochat-switch");
   if (autoChatSw) {
     autoChatSw.setAttribute("aria-checked", String(!!(cwPrefs && cwPrefs.auto_execute_chat)));
@@ -6114,13 +6244,13 @@ function renderCollabWorkbench() {
       ' style="left:' + p.x + 'px;top:' + p.y + 'px">' +
       '<div class="cw-node-head">' +
         '<div class="cw-node-title">' + esc(tk.title) + '</div>' +
-        '<span class="cw-st-pill st-' + esc(effSt) + '">' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
+        '<span class="cw-st-pill st-' + esc(effSt) + '"' + cwStatusLiveAttrs(tk) + '>' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
       '</div>' +
       '<div class="cw-node-lineage">' +
         '<span class="cw-ag-tag ' + esc(agCls) + '">' + esc(cwAgentDisplayName(tk.claimed_by || tk.assigned_agent)) + '</span>' +
       '</div>' +
       '<div class="cw-node-foot">' +
-        (activeRun ? ('<span class="cw-foot-chip is-live-run">' + esc(activeRun.elapsed_sec || 0) + 's</span>') : '') +
+        (activeRun ? ('<span class="cw-foot-chip is-live-run">' + esc(cwPhaseShortLabel(activeRun.phase || "worker_running")) + '</span>') : '') +
         (tk.changed_count > 0 ? ('<span class="cw-foot-chip">' + esc(tk.changed_count) + ' ' + esc(C.filesUnit || "files") + '</span>') : '') +
       '</div>' +
     '</article>';
@@ -6154,7 +6284,7 @@ function renderCollabWorkbench() {
         (showPreview ? ('<div class="cw-list-preview">' + esc(previewTxt) + '</div>') : '') +
       '</div>' +
       '<div class="cw-list-right">' +
-        '<span class="cw-st-pill st-' + esc(effSt) + '">' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
+        '<span class="cw-st-pill st-' + esc(effSt) + '"' + cwStatusLiveAttrs(tk) + '>' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
       '</div>' +
     '</div>';
   }).join("") : '<div class="cw-dr-lineage">' + esc(C.noFilteredTasks || "No tasks in this filter.") + '</div>';
@@ -6196,10 +6326,12 @@ function renderCollabDrawer() {
   lastSig.cwDrawer = sig;
 
   const effSt = cwEffectiveStatus(tk);
+  const phaseInfo = cwGetLivePhaseInfo(tk);
+  const isActivelyRunning = !!phaseInfo;
   const rawBaseDr = tk.repo_root ? (String(tk.repo_root).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "") : "";
   const repoBaseDr = (tk.is_demo || rawBaseDr === "_demo_repo") ? (C.demoRepoShort || "Sandbox") : rawBaseDr;
   document.getElementById("cw-dr-badges").innerHTML =
-    '<span class="cw-st-pill st-' + esc(effSt) + '">' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
+    '<span class="cw-st-pill st-' + esc(effSt) + '"' + cwStatusLiveAttrs(tk) + '>' + esc(cwStatusLabel(effSt, tk)) + '</span>' +
     (repoBaseDr ? ('<span class="cw-foot-chip mono">' + esc(repoBaseDr) + '</span>') : '') +
     (tk.status !== "accepted" ? ('<span class="cw-foot-chip">' + esc(C.safeCopyBadge || "Safe isolated copy") + '</span>') : '');
 
@@ -6221,9 +6353,109 @@ function renderCollabDrawer() {
     setText("cw-dr-rw-text", tk.review_note || "");
   }
 
+  const ev = tk.evidence || {};
+  const wsSync = (ev.workspace_sync && typeof ev.workspace_sync === "object") ? ev.workspace_sync : null;
+  const syncBox = document.getElementById("cw-dr-sync-box");
+  if (syncBox) {
+    if (wsSync && wsSync.dirty_synced && tk.status !== "accepted") {
+      const ovFiles = Array.isArray(wsSync.overlapping_dirty_files) ? wsSync.overlapping_dirty_files : [];
+      const dCount = Number(wsSync.dirty_count) || (Array.isArray(wsSync.base_dirty_files) ? wsSync.base_dirty_files.length : 0);
+      if (ovFiles.length > 0) {
+        const shownOv = ovFiles.slice(0, 3).join(", ") + (ovFiles.length > 3 ? (" (+" + (ovFiles.length - 3) + ")") : "");
+        syncBox.hidden = false;
+        syncBox.textContent = cwFmt(
+          C.dirtySyncOverlapNote || "Includes your uncommitted local changes in {files}. Merging will update your working folder safely without affecting your other uncommitted files.",
+          { files: shownOv }
+        );
+      } else if (dCount > 0) {
+        syncBox.hidden = false;
+        syncBox.textContent = cwFmt(
+          C.dirtySyncBaseNote || "Synced {count} uncommitted local file(s) into this safe copy so edits and tests run against your real current project state.",
+          { count: dCount }
+        );
+      } else {
+        syncBox.hidden = true;
+      }
+    } else {
+      syncBox.hidden = true;
+    }
+  }
+
+  const mergeSt = (ev.merge_status && typeof ev.merge_status === "object") ? ev.merge_status : null;
+  const conflictBox = document.getElementById("cw-dr-conflict-box");
+  if (conflictBox) {
+    if (mergeSt && mergeSt.conflict && tk.status !== "accepted") {
+      const cFiles = Array.isArray(mergeSt.conflict_files) ? mergeSt.conflict_files : [];
+      const filesTxt = cFiles.length ? cFiles.slice(0, 3).join(", ") : "modified files";
+      conflictBox.hidden = false;
+      conflictBox.innerHTML =
+        '<div class="cw-conflict-head">' + esc(C.mergeConflictTitle || "Merge paused safely (your main project was not touched)") + '</div>' +
+        '<div class="cw-conflict-body">' + esc(mergeSt.message || "") + '</div>' +
+        (cFiles.length
+          ? ('<div class="cw-conflict-files">' + cFiles.map(cf => '<span class="cw-foot-chip mono">' + esc(cf) + '</span>').join("") + '</div>')
+          : '') +
+        '<div class="cw-conflict-hint">' + esc(cwFmt(
+          C.mergeConflictHint || "Resolve or commit the overlapping edits in {files}, or send a revision instruction below so the worker adapts to your latest changes.",
+          { files: filesTxt }
+        )) + '</div>' +
+        (tk.worktree_path
+          ? ('<div class="cw-conflict-acts"><button type="button" class="btn btn-xs" data-action="cw-open-folder" data-folder="worktree">' + esc(C.openWorktreeBtn || "Open isolated folder") + '</button></div>')
+          : '');
+    } else {
+      conflictBox.hidden = true;
+      conflictBox.innerHTML = "";
+    }
+  }
+
+  const stageCard = document.getElementById("cw-dr-stage-card");
+  if (stageCard) {
+    if (phaseInfo) {
+      const ph = phaseInfo.phase;
+      const stepIdx = ph === "worktree_prep" ? 0 : (ph === "worker_running" ? 1 : ((ph === "verifying" || ph === "self_healing") ? 2 : 3));
+      const stepLabels = [
+        C.stageStepCopy || "1. Safe copy",
+        C.stageStepEdit || "2. AI edit",
+        C.stageStepVerify || "3. Test & heal",
+        C.stageStepJudge || "4. AI audit"
+      ];
+      let descTxt = C.stageDescWorker || "{engine} is reading project context and editing inside the safe copy...";
+      if (ph === "worktree_prep") {
+        descTxt = C.stageDescPrep || "Creating isolated Git copy and syncing your current working files...";
+      } else if (ph === "verifying") {
+        descTxt = (C.stageDescVerify || "Running verification checks inside the safe copy...") + (phaseInfo.detail ? (" (" + phaseInfo.detail + ")") : "");
+      } else if (ph === "self_healing") {
+        descTxt = C.stageDescSelfHeal || "Test check found an issue; worker is running an automatic repair pass...";
+      } else if (ph === "judging") {
+        descTxt = cwFmt(C.stageDescJudge || "{reviewer} is auditing the code diff in read-only mode...", { reviewer: phaseInfo.engineLabel });
+      } else {
+        descTxt = cwFmt(descTxt, { engine: phaseInfo.engineLabel });
+      }
+      const timerStart = phaseInfo.startedAt || phaseInfo.phaseStartedAt || 0;
+      const timerSec = cwLiveElapsedSec(timerStart, phaseInfo.elapsedSec);
+      stageCard.hidden = false;
+      stageCard.innerHTML =
+        '<div class="cw-stage-head">' +
+          '<div class="cw-stage-title-wrap">' +
+            '<span class="cw-stage-pulse" aria-hidden="true"></span>' +
+            '<span class="cw-stage-title">' + esc(cwPhaseShortLabel(ph)) + '</span>' +
+          '</div>' +
+          '<span class="cw-stage-timer mono" data-cw-live-start="' + esc(timerStart) + '" data-cw-live-fallback="' + esc(phaseInfo.elapsedSec || 0) + '">' + esc(timerSec) + 's</span>' +
+        '</div>' +
+        '<p class="cw-stage-desc">' + esc(descTxt) + '</p>' +
+        '<div class="cw-stage-steps">' +
+          stepLabels.map((lbl, idx) => {
+            const cls = idx < stepIdx ? " is-done" : (idx === stepIdx ? " is-active" : "");
+            return '<span class="cw-stage-step' + cls + '">' + esc(lbl) + '</span>';
+          }).join("") +
+        '</div>';
+    } else {
+      stageCard.hidden = true;
+      stageCard.innerHTML = "";
+    }
+  }
+
   const runBox = document.getElementById("cw-dr-runner-box");
   const rSnap = tk.runner || null;
-  const isActivelyRunning = !!(rSnap && (rSnap.status === "running" || rSnap.status === "starting" || rSnap.status === "verifying"));
   if (runBox) {
     runBox.hidden = !rSnap;
     if (rSnap) {
@@ -6235,13 +6467,14 @@ function renderCollabDrawer() {
       const rDot = document.getElementById("cw-dr-runner-dot");
       if (rDot) rDot.className = "dot " + (isActivelyRunning ? "ok" : (rSnap.status === "succeeded" ? "ok" : "warn"));
       setText("cw-dr-runner-lbl", rSnap.engine_label || cwAgentDisplayName(rSnap.engine));
+      const statPrefix = isActivelyRunning ? cwPhaseShortLabel(rSnap.phase || rSnap.status) : rSnap.status;
       setText(
         "cw-dr-runner-stat",
-        rSnap.status + (rSnap.pid ? (" · PID " + rSnap.pid) : "") + " · " + (rSnap.elapsed_sec || 0) + "s"
+        statPrefix + (rSnap.pid ? (" · PID " + rSnap.pid) : "") + " · " + cwLiveElapsedSec(rSnap.started_at, rSnap.elapsed_sec) + "s"
       );
       const stopBtn = document.getElementById("cw-dr-stop-runner");
       if (stopBtn) {
-        stopBtn.hidden = !isActivelyRunning;
+        stopBtn.hidden = !(rSnap.status === "running" || rSnap.status === "starting" || rSnap.status === "verifying");
         stopBtn.textContent = L.procStop || "Stop";
       }
       const rOut = document.getElementById("cw-dr-runner-out");
@@ -6258,7 +6491,20 @@ function renderCollabDrawer() {
     shaParts.push(tk.short_base + " -> " + (tk.short_merged || tk.short_head));
   }
   setText("cw-dr-sha", shaParts.join(" · "));
-  setText("cw-dr-summary", tk.summary || (isActivelyRunning ? (C.runningSummaryHint || "Worker is editing and verifying inside the isolated Git worktree...") : (C.noSummaryYet || "Waiting for code changes in isolated worktree.")));
+  const installedRunnersForSummary = cwRunners.filter(r => r.installed);
+  const isChatQueuedIdle = !isActivelyRunning && effSt === "queued" && (
+    !installedRunnersForSummary.length || String(tk.assigned_agent || "").toLowerCase() === "chat-direct"
+  );
+  setText(
+    "cw-dr-summary",
+    tk.summary || (
+      isActivelyRunning
+        ? (C.runningSummaryHint || "Worker is editing and verifying inside the isolated Git worktree...")
+        : (isChatQueuedIdle
+          ? (C.chatDirectQueuedHint || "Queued for Chat AI / MCP worker: tell your connected Gemini or Claude chat to pick up this Collab task, or click Connect Agent on the left to add a local CLI.")
+          : (C.noSummaryYet || "Waiting for code changes in isolated worktree."))
+    )
+  );
 
   const crits = Array.isArray(tk.criteria) ? tk.criteria : [];
   const critSec = document.getElementById("cw-dr-crit-sec");
@@ -6293,18 +6539,18 @@ function renderCollabDrawer() {
     vOut.textContent = tk.verify_output || "";
   }
 
-  const ev = tk.evidence || {};
   const changed = Array.isArray(ev.changed_files) ? ev.changed_files : [];
   const totAdd = Number(ev.total_additions) || 0;
   const totDel = Number(ev.total_deletions) || 0;
   const installedForJudge = cwRunners.filter(r => r.installed);
   const coderLow = String(tk.claimed_by || tk.assigned_agent || "").toLowerCase();
+  const distinctPeersForJudge = installedForJudge.filter(r => !String(r.engine).endsWith("-auto") && String(r.engine).toLowerCase() !== coderLow);
 
   // Render Hero Independent AI Cross-Review Card (Zero-Code-Reading Acceptance!)
   const judgeCard = document.getElementById("cw-dr-judge-card");
   if (judgeCard) {
     const aiRev = ev.ai_review || null;
-    const isJudgingNow = (cwJudgingTaskId === tk.task_id) || cwJudgingTasks.includes(tk.task_id) || !!(rSnap && rSnap.status === "reviewing");
+    const isJudgingNow = !!(phaseInfo && phaseInfo.phase === "judging");
     if (!changed.length && !aiRev && !isJudgingNow) {
       judgeCard.hidden = true;
       judgeCard.innerHTML = "";
@@ -6312,26 +6558,31 @@ function renderCollabDrawer() {
       judgeCard.hidden = false;
       const buildJudgeSelect = () => {
         if (!installedForJudge.length) return "";
-        const defPeer = installedForJudge.find(r => !r.engine.endsWith("-auto") && String(r.engine).toLowerCase() !== coderLow) ||
+        const defPeer = distinctPeersForJudge[0] ||
           installedForJudge.find(r => String(r.engine).toLowerCase() !== coderLow) ||
           installedForJudge[0];
         const chosenJ = (cwPrefs && cwPrefs.default_reviewer && installedForJudge.some(r => r.engine === cwPrefs.default_reviewer))
           ? cwPrefs.default_reviewer
           : defPeer.engine;
         return '<select class="select cw-eng-sel" id="cw-dr-judge-sel">' +
-          installedForJudge.map(r =>
-            '<option value="' + esc(r.engine) + '"' + (r.engine === chosenJ ? ' selected' : '') + '>' +
-              esc(r.label) + (String(r.engine).toLowerCase() !== coderLow ? (" (" + (C.independentPeerTag || "cross-check") + ")") : "") +
-            '</option>'
-          ).join("") +
+          installedForJudge.map(r => {
+            const isPeer = String(r.engine).toLowerCase() !== coderLow;
+            const tagTxt = isPeer ? (" (" + (C.independentPeerTag || "cross-check") + ")") : (" (" + (C.cleanRoomBadge || "clean-room") + ")");
+            return '<option value="' + esc(r.engine) + '"' + (r.engine === chosenJ ? ' selected' : '') + '>' +
+              esc(r.label) + esc(tagTxt) +
+            '</option>';
+          }).join("") +
         '</select>';
       };
 
       if (isJudgingNow) {
+        const jStart = (phaseInfo && (phaseInfo.phaseStartedAt || phaseInfo.startedAt)) || 0;
+        const jSec = cwLiveElapsedSec(jStart, phaseInfo ? phaseInfo.phaseElapsedSec : 0);
         judgeCard.className = "cw-judge-card";
         judgeCard.innerHTML =
           '<div class="cw-judge-top">' +
             '<span class="cw-judge-verdict-pill">' + esc(C.judgeRunningTitle || "Independent AI Judge is auditing code changes...") + '</span>' +
+            '<span class="cw-stage-timer mono" data-cw-live-start="' + esc(jStart) + '" data-cw-live-fallback="' + esc(jSec) + '">' + esc(jSec) + 's</span>' +
           '</div>' +
           '<p class="cw-ev-summary">' + esc(C.judgeRunningDesc || "Checking whether your goal was met and scanning for hidden bugs or unintended deletions so you do not need to read raw code.") + '</p>';
       } else if (aiRev) {
@@ -6344,17 +6595,28 @@ function renderCollabDrawer() {
         const rkList = Array.isArray(aiRev.risks) ? aiRev.risks : [];
         const bullets = wcList.concat(rkList);
         const fixPrompt = String(aiRev.fix_prompt || "").trim();
+        const revName = aiRev.reviewer_label || aiRev.reviewer || "AI";
+        const modeChip = aiRev.cross_checked
+          ? ('<span class="cw-foot-chip">' + esc(C.crossCheckedBadge || "Independent cross-check") + '</span>')
+          : ('<span class="cw-foot-chip is-clean-room">' + esc(C.cleanRoomBadge || "Clean-room read-only review") + '</span>');
+        const singleCliExplain = !aiRev.cross_checked
+          ? ('<p class="cw-judge-mode-note">' + esc(cwFmt(
+              C.singleCliJudgeNote || "Only one local AI CLI ({reviewer}) is detected on this PC, so GemBridge ran a fresh zero-memory read-only audit. Install a second CLI anytime for cross-model blind review.",
+              { reviewer: revName }
+            )) + '</p>')
+          : '';
         judgeCard.innerHTML =
           '<div class="cw-judge-top">' +
             '<div class="cw-judge-badges">' +
               '<span class="cw-judge-verdict-pill is-' + v + '">' + esc(vLabel) + '</span>' +
-              '<span class="cw-foot-chip">' + esc((C.judgeByPrefix || "Judge: ") + (aiRev.reviewer_label || aiRev.reviewer || "AI")) + '</span>' +
-              (aiRev.cross_checked ? ('<span class="cw-foot-chip">' + esc(C.crossCheckedBadge || "Cross-checked") + '</span>') : '') +
+              '<span class="cw-foot-chip">' + esc((C.judgeByPrefix || "Judge: ") + revName) + '</span>' +
+              modeChip +
             '</div>' +
             (installedForJudge.length ? ('<button type="button" class="btn btn-ghost btn-xs" data-action="cw-run-judge">' + esc(C.reJudgeBtn || "Re-check") + '</button>') : '') +
           '</div>' +
           '<p class="cw-judge-headline">' + esc(aiRev.headline || "") + '</p>' +
           (bullets.length ? ('<ul class="cw-judge-bullets">' + bullets.map(b => '<li>' + esc(b) + '</li>').join("") + '</ul>') : '') +
+          singleCliExplain +
           ((fixPrompt && tk.status !== "accepted" && installedForJudge.length)
             ? ('<div class="cw-judge-fix-box">' +
                 '<span class="cw-judge-fix-text"><strong>' + esc(C.judgeSuggestPrefix || "Suggested fix: ") + '</strong>' + esc(fixPrompt) + '</span>' +
@@ -6363,11 +6625,20 @@ function renderCollabDrawer() {
             : '');
       } else {
         judgeCard.className = "cw-judge-card";
+        let idleDesc = C.judgeIdleDesc || "Automatically picks a different AI from the coder to inspect the underlying changes and give you a plain-language verdict.";
+        if (!installedForJudge.length) {
+          idleDesc = C.judgeNoCliDesc || "No local AI CLI (Codex, Claude Code, Gemini CLI, or Antigravity) is detected on this PC yet, so local one-click AI auditing is unavailable. You can still inspect the file summary below and merge safely.";
+        } else if (!distinctPeersForJudge.length) {
+          idleDesc = cwFmt(
+            C.judgeSingleCliDesc || "Only {reviewer} is installed locally, so auditing runs a fresh zero-memory read-only session in an isolated folder (install a second CLI anytime for cross-model review).",
+            { reviewer: installedForJudge[0].label || installedForJudge[0].engine }
+          );
+        }
         judgeCard.innerHTML =
           '<div class="cw-judge-top">' +
-            '<strong>' + esc(C.judgeIdleTitle || "No need to read code: let another independent AI audit it") + '</strong>' +
+            '<strong>' + esc(C.judgeIdleTitle || "Skip reading code: let an independent AI audit it") + '</strong>' +
           '</div>' +
-          '<p class="cw-ev-summary">' + esc(C.judgeIdleDesc || "Picks a different AI from the coder to check for bugs, missing details, or unsafe edits, and gives you a plain-language verdict.") + '</p>' +
+          '<p class="cw-ev-summary">' + esc(idleDesc) + '</p>' +
           (installedForJudge.length
             ? ('<div class="cw-judge-bar">' +
                 buildJudgeSelect() +
@@ -7099,14 +7370,26 @@ async function handleCollabWorkbenchAction(act, actEl, L) {
     if (!cwSelectedTaskId) return true;
     const op = actEl.dataset.op;
     const tk = cwSelectedDetail || cwTasks.find(x => x.task_id === cwSelectedTaskId);
-    await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
-      op,
-      agent: tk ? tk.assigned_agent : "local-worker"
-    });
+    const wasDirtySynced = !!(tk && tk.evidence && tk.evidence.workspace_sync && tk.evidence.workspace_sync.dirty_synced);
+    try {
+      await apiPost("/_local/api/collab/dag/tasks/" + encodeURIComponent(cwSelectedTaskId) + "/action", {
+        op,
+        agent: tk ? tk.assigned_agent : "local-worker"
+      });
+    } catch (e) {
+      await Promise.all([loadCollabDag(false), loadCollabTaskDetail(cwSelectedTaskId, false)]);
+      throw e;
+    }
     await Promise.all([loadCollabDag(false), refresh(false)]);
-    if (op === "accept") showToast(C.toastAcceptedMerged || "Accepted & merged into target branch");
-    else if (op === "capture_evidence") showToast(C.toastCaptured || "Objective Git diff captured");
-    else if (op === "start_worktree") showToast(C.toastWtReady || "Isolated Git worktree provisioned");
+    if (op === "accept") {
+      showToast(wasDirtySynced
+        ? (C.toastMergedWorkingTree || "Merged into your working files safely (kept your other uncommitted edits intact)")
+        : (C.toastAcceptedMerged || "Accepted & merged into target branch"));
+    } else if (op === "capture_evidence") {
+      showToast(C.toastCaptured || "Objective Git diff captured");
+    } else if (op === "start_worktree") {
+      showToast(C.toastWtReady || "Isolated Git worktree provisioned");
+    }
     return true;
   }
   if (act === "cw-run-verify") {
@@ -7263,7 +7546,10 @@ async function handleCollabWorkbenchAction(act, actEl, L) {
         renderCollabWorkbench();
         if (cwSelectedTaskId) await loadCollabTaskDetail(cwSelectedTaskId, false);
         refresh(false);
-        showToast(C.toastQuickDispatched || "Task dispatched to isolated Git worktree");
+        const didAutoStart = Array.isArray(res.auto_started) && res.auto_started.length > 0;
+        showToast(didAutoStart
+          ? (C.toastQuickDispatched || "Task dispatched to isolated Git worktree")
+          : (C.toastQueuedForChat || "Task queued safely: ask your connected Chat AI to claim & submit it, or connect a local CLI worker"));
       } catch (e) {
         showToast(t("toastErr", { msg: e.message }));
       } finally {

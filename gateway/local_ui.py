@@ -54,13 +54,13 @@ except Exception:
         from .brand import FAVICON_HTML_HEAD_TAGS as _FAVICON_HTML_HEAD_TAGS  # type: ignore[no-redef]
         from .oauth_i18n import render_hub_oauth_callback_html  # type: ignore[no-redef]
     except Exception:
-        _PKG_VERSION = "0.13.0"
+        _PKG_VERSION = "0.13.1"
         _cfg = None  # type: ignore[assignment]
         _BRAND_MARK_SVG = ""
         _FAVICON_HTML_HEAD_TAGS = ""
         render_hub_oauth_callback_html = None  # type: ignore[assignment]
 
-UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.13.0")
+UI_DEFAULT_VERSION = str(_PKG_VERSION or "0.13.1")
 
 _PROXY_HEADERS = (
     "x-forwarded-for",

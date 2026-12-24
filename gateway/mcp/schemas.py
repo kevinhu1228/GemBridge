@@ -724,8 +724,21 @@ def normalize_disabled_toolsets(raw: Any, *, strict: bool = False) -> tuple[str,
 V096_SLIMMING_SAVED_CHARS_PER_NATIVE_TOOL = 650
 
 
+_SURROGATE_RE = re.compile(f"[{chr(0xD800)}-{chr(0xDFFF)}]")
+
+
 def _compact_json(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    """Serialize compact RFC 8259 JSON safe for JS/JSPB parsers, SSE lines, and UTF-8 wire framing."""
+    s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    if "\u2028" in s:
+        s = s.replace("\u2028", "\\u2028")
+    if "\u2029" in s:
+        s = s.replace("\u2029", "\\u2029")
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        s = _SURROGATE_RE.sub("\ufffd", s)
+    return s
 
 
 def estimate_schema_tokens(defs: list[dict[str, Any]]) -> tuple[int, int]:

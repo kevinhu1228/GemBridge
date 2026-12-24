@@ -67,7 +67,7 @@ def _resolve_hub_client_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "0.13.0"
+    return "0.13.1"
 
 
 HUB_CONFIG_FILENAME = "mcp_hub.json"

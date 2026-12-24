@@ -56,9 +56,10 @@ def safe_project_scope(name: str) -> str:
     raw = str(name or "").strip()
     if not raw:
         return "global"
-    if memory_store._SAFE_PROJECT_RE.match(raw):
+    ws_norm = re.sub(r"[ \u00a0\u3000]+", "_", raw)
+    if memory_store._SAFE_PROJECT_RE.match(ws_norm):
         try:
-            return memory_store.normalize_scope(f"project:{raw}", allow_empty=False)
+            return memory_store.normalize_scope(f"project:{ws_norm}", allow_empty=False)
         except ValueError:
             pass
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw)

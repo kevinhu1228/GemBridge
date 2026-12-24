@@ -63,6 +63,14 @@ _SAFE_BATCH_ID_RE = re.compile(r"^bat_[a-z0-9_]{4,32}$")
 _SAFE_CUSTOM_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{1,47}$")
 
 
+class CollabMergeConflictError(ValueError):
+    """Raised when merging a worktree pauses safely due to overlapping main-repo edits."""
+
+    def __init__(self, message: str, *, conflict_files: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.conflict_files: list[str] = list(conflict_files or [])
+
+
 def init_dag_tables(conn: sqlite3.Connection) -> None:
     """Create DAG workflow & cockpit preference tables inside an active `BEGIN IMMEDIATE` transaction on `collab.db`."""
     conn.execute(
@@ -610,6 +618,36 @@ class CollabDagManager:
         finally:
             conn.close()
 
+    @staticmethod
+    def _preserve_evidence_metadata(
+        prev_ev: Any,
+        new_ev: dict[str, Any],
+        *,
+        keep_merge_status_on_same_diff: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(prev_ev, dict):
+            return new_ev
+        cur_dsha = hashlib.sha1(str(new_ev.get("diff_text") or "").encode("utf-8")).hexdigest()[:12]
+        prev_rev = prev_ev.get("ai_review")
+        if isinstance(prev_rev, dict) and prev_rev.get("diff_sha") == cur_dsha:
+            new_ev["ai_review"] = prev_rev
+        ws_sync = prev_ev.get("workspace_sync")
+        if isinstance(ws_sync, dict):
+            ws_copy = dict(ws_sync)
+            base_dirty_set = set(ws_copy.get("base_dirty_files") or [])
+            changed_paths = [
+                str(f.get("path") or "")
+                for f in (new_ev.get("changed_files") or [])
+                if isinstance(f, dict) and f.get("path")
+            ]
+            ws_copy["overlapping_dirty_files"] = [p for p in changed_paths if p in base_dirty_set]
+            new_ev["workspace_sync"] = ws_copy
+        if keep_merge_status_on_same_diff:
+            prev_ms = prev_ev.get("merge_status")
+            if isinstance(prev_ms, dict) and prev_ms.get("diff_sha") == cur_dsha:
+                new_ev["merge_status"] = prev_ms
+        return new_ev
+
     def get_task_detail(
         self,
         task_id: str,
@@ -633,10 +671,7 @@ class CollabDagManager:
                         base_commit=str(row["base_commit"]),
                         redact_fn=self._redact_fn,
                     )
-                    cur_dsha = hashlib.sha1(str(ev.get("diff_text") or "").encode("utf-8")).hexdigest()[:12]
-                    prev_rev = prev_ev.get("ai_review") if isinstance(prev_ev, dict) else None
-                    if isinstance(prev_rev, dict) and prev_rev.get("diff_sha") == cur_dsha:
-                        ev["ai_review"] = prev_rev
+                    self._preserve_evidence_metadata(prev_ev, ev, keep_merge_status_on_same_diff=True)
                     head_sha = str(ev.get("head_commit") or row["head_commit"] or "")
                     now = time.time()
                     conn.execute(
@@ -1056,13 +1091,30 @@ class CollabDagManager:
                 )
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
+                    ev_claim = json.loads(row["evidence_json"] or "{}")
+                    if not isinstance(ev_claim, dict):
+                        ev_claim = {}
+                    if not wt_info.get("reused"):
+                        base_dirty_list = list(wt_info.get("base_dirty_files") or [])
+                        ev_claim["workspace_sync"] = {
+                            "dirty_synced": bool(wt_info.get("dirty_synced")),
+                            "repo_head_commit": str(wt_info.get("repo_head_commit") or wt_info["base_commit"]),
+                            "base_dirty_files": base_dirty_list[:50],
+                            "dirty_count": len(base_dirty_list),
+                            "skipped_dirty_files": list(wt_info.get("skipped_dirty_files") or [])[:20],
+                            "overlapping_dirty_files": [],
+                        }
+                    dirty_cnt = len(wt_info.get("base_dirty_files") or [])
+                    claim_detail = f"Provisioned isolated worktree ({wt_info['worktree_branch']})"
+                    if wt_info.get("dirty_synced") and dirty_cnt > 0:
+                        claim_detail += f" and synced {dirty_cnt} uncommitted local file(s)"
                     hist = json.loads(row["history_json"] or "[]")
                     hist.append(
                         {
                             "ts": now,
                             "actor": w_norm,
                             "event": "claimed",
-                            "detail": f"Provisioned isolated worktree ({wt_info['worktree_branch']})",
+                            "detail": claim_detail,
                         }
                     )
                     conn.execute(
@@ -1075,6 +1127,7 @@ class CollabDagManager:
                             target_branch = ?,
                             base_commit = CASE WHEN base_commit = '' THEN ? ELSE base_commit END,
                             head_commit = ?,
+                            evidence_json = ?,
                             history_json = ?,
                             updated_at = ?
                         WHERE task_id = ?
@@ -1086,6 +1139,7 @@ class CollabDagManager:
                             wt_info["target_branch"],
                             wt_info["base_commit"],
                             wt_info["head_commit"],
+                            json.dumps(ev_claim, ensure_ascii=False),
                             json.dumps(hist, ensure_ascii=False),
                             now,
                             tid,
@@ -1234,10 +1288,7 @@ class CollabDagManager:
                     base_commit=str(row["base_commit"]),
                     redact_fn=self._redact_fn,
                 )
-                cur_dsha_sub = hashlib.sha1(str(ev.get("diff_text") or "").encode("utf-8")).hexdigest()[:12]
-                prev_rev_sub = prev_ev_sub.get("ai_review") if isinstance(prev_ev_sub, dict) else None
-                if isinstance(prev_rev_sub, dict) and prev_rev_sub.get("diff_sha") == cur_dsha_sub:
-                    ev["ai_review"] = prev_rev_sub
+                self._preserve_evidence_metadata(prev_ev_sub, ev, keep_merge_status_on_same_diff=False)
                 now = time.time()
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
@@ -1316,7 +1367,9 @@ class CollabDagManager:
         fix_prompt = self._sanitize_text(str(review.get("fix_prompt") or ""), field_name="ai_review fix_prompt", max_chars=500)
         reviewer = self._sanitize_text(str(review.get("reviewer") or "judge"), field_name="reviewer", max_chars=48)
         reviewer_label = self._sanitize_text(str(review.get("reviewer_label") or reviewer), field_name="reviewer_label", max_chars=80)
+        coder_engine = self._sanitize_text(str(review.get("coder_engine") or ""), field_name="coder_engine", max_chars=48)
         cross_checked = bool(review.get("cross_checked", True))
+        review_mode = "cross_model" if cross_checked else "clean_room_same_engine"
         now = time.time()
 
         with self._lock:
@@ -1335,7 +1388,9 @@ class CollabDagManager:
                         "verdict": verdict,
                         "reviewer": reviewer,
                         "reviewer_label": reviewer_label,
+                        "coder_engine": coder_engine,
                         "cross_checked": cross_checked,
+                        "review_mode": review_mode,
                         "headline": headline,
                         "what_changed": what_changed,
                         "risks": risks,
@@ -1520,12 +1575,18 @@ class CollabDagManager:
                 wt_path = str(row["worktree_path"]).strip()
                 wt_branch = str(row["worktree_branch"]).strip()
                 repo_root = str(row["repo_root"]).strip()
+                base_commit = str(row["base_commit"]).strip()
                 t_title = str(row["title"])
                 bid = str(row["batch_id"])
+                ev_pre = json.loads(row["evidence_json"] or "{}")
+                ws_sync = ev_pre.get("workspace_sync") if isinstance(ev_pre, dict) else None
+                dirty_synced = bool(ws_sync.get("dirty_synced")) if isinstance(ws_sync, dict) else False
             finally:
                 conn.close()
 
         merged_sha = ""
+        merge_mode = "git_commit"
+        applied_files: list[str] = []
         if wt_path and Path(wt_path).exists() and repo_root:
             mres = worktree_ops.merge_and_cleanup_worktree(
                 home_dir=home_dir,
@@ -1534,11 +1595,63 @@ class CollabDagManager:
                 worktree_path=wt_path,
                 worktree_branch=wt_branch,
                 task_title=t_title,
+                base_commit=base_commit,
+                dirty_synced=dirty_synced,
                 cleanup_after=True,
             )
             if not mres.get("ok"):
-                raise ValueError(str(mres.get("error") or "Git merge conflict aborted safely"))
+                err_msg = str(mres.get("error") or "Merge paused safely to protect your main project files.")
+                conflict_files = [str(x) for x in (mres.get("conflict_files") or []) if str(x).strip()]
+                now_err = time.time()
+                with self._lock:
+                    conn = self._connect()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE;")
+                        try:
+                            r_err = conn.execute(
+                                "SELECT evidence_json, history_json FROM collab_dag_tasks WHERE task_id = ?",
+                                (tid,),
+                            ).fetchone()
+                            if r_err is not None:
+                                ev_err = json.loads(r_err["evidence_json"] or "{}")
+                                if not isinstance(ev_err, dict):
+                                    ev_err = {}
+                                dsha_err = hashlib.sha1(str(ev_err.get("diff_text") or "").encode("utf-8")).hexdigest()[:12]
+                                ev_err["merge_status"] = {
+                                    "conflict": True,
+                                    "conflict_files": conflict_files,
+                                    "message": err_msg,
+                                    "diff_sha": dsha_err,
+                                    "updated_at": now_err,
+                                }
+                                hist_err = json.loads(r_err["history_json"] or "[]")
+                                hist_err.append(
+                                    {
+                                        "ts": now_err,
+                                        "actor": "GemBridge",
+                                        "event": "merge_paused",
+                                        "detail": err_msg,
+                                    }
+                                )
+                                conn.execute(
+                                    "UPDATE collab_dag_tasks SET evidence_json = ?, history_json = ?, updated_at = ? WHERE task_id = ?",
+                                    (
+                                        json.dumps(ev_err, ensure_ascii=False),
+                                        json.dumps(hist_err, ensure_ascii=False),
+                                        now_err,
+                                        tid,
+                                    ),
+                                )
+                            conn.execute("COMMIT;")
+                        except Exception:
+                            conn.execute("ROLLBACK;")
+                            raise
+                    finally:
+                        conn.close()
+                raise CollabMergeConflictError(err_msg, conflict_files=conflict_files)
             merged_sha = str(mres.get("merged_commit") or "")
+            merge_mode = str(mres.get("merge_mode") or "git_commit")
+            applied_files = [str(x) for x in (mres.get("applied_files") or []) if str(x).strip()]
 
         now = time.time()
         with self._lock:
@@ -1546,19 +1659,39 @@ class CollabDagManager:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 try:
-                    row = conn.execute("SELECT criteria_json, history_json FROM collab_dag_tasks WHERE task_id = ?", (tid,)).fetchone()
+                    row = conn.execute(
+                        "SELECT criteria_json, evidence_json, history_json FROM collab_dag_tasks WHERE task_id = ?",
+                        (tid,),
+                    ).fetchone()
                     if row is not None:
                         criteria = json.loads(row["criteria_json"] or "[]")
                         for c_item in criteria:
                             if isinstance(c_item, dict):
                                 c_item["passed"] = True
+                        ev_ok = json.loads(row["evidence_json"] or "{}")
+                        if not isinstance(ev_ok, dict):
+                            ev_ok = {}
+                        ev_ok.pop("merge_status", None)
+                        ev_ok["merge_result"] = {
+                            "mode": merge_mode,
+                            "applied_files": applied_files,
+                            "merged_commit": merged_sha,
+                            "merged_at": now,
+                        }
                         hist = json.loads(row["history_json"] or "[]")
+                        if merge_mode == "working_tree":
+                            acc_detail = (
+                                f"Merged {len(applied_files)} changed file(s) safely into working directory "
+                                "(preserved uncommitted project edits) and pruned isolated worktree"
+                            )
+                        else:
+                            acc_detail = f"Accepted & merged ({merged_sha[:7] or 'no-op'}) and pruned isolated worktree"
                         hist.append(
                             {
                                 "ts": now,
                                 "actor": "Chief",
                                 "event": "accepted",
-                                "detail": f"Accepted & merged ({merged_sha[:7] or 'no-op'}) and pruned isolated worktree",
+                                "detail": acc_detail,
                             }
                         )
                         conn.execute(
@@ -1568,6 +1701,7 @@ class CollabDagManager:
                                 merged_commit = ?,
                                 worktree_path = '',
                                 criteria_json = ?,
+                                evidence_json = ?,
                                 history_json = ?,
                                 updated_at = ?
                             WHERE task_id = ?
@@ -1575,6 +1709,7 @@ class CollabDagManager:
                             (
                                 merged_sha,
                                 json.dumps(criteria, ensure_ascii=False),
+                                json.dumps(ev_ok, ensure_ascii=False),
                                 json.dumps(hist, ensure_ascii=False),
                                 now,
                                 tid,

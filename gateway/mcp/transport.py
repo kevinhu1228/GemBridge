@@ -23,7 +23,12 @@ from ..oauth_server import (
     _resolve_public_base_url,
     _sha256_hex,
 )
-from .dispatch import SUPPORTED_MCP_VERSIONS, forget_session_protocol_version, handle_jsonrpc_message
+from .dispatch import (
+    SUPPORTED_MCP_VERSIONS,
+    _lookup_session_protocol_version,
+    forget_session_protocol_version,
+    handle_jsonrpc_message,
+)
 from .schemas import _compact_json, get_tool_write_lane
 
 if TYPE_CHECKING:
@@ -319,11 +324,7 @@ class MCPNotificationHub:
                 pass
 
     def notify_tools_changed(self) -> int:
-        payload = json.dumps(
-            {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        payload = _compact_json({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
         with self._lock:
             self._prune_closed_locked()
             targets = list(self._subscribers)
@@ -342,11 +343,7 @@ class MCPNotificationHub:
         fid = str(family_id or "").strip()
         if not fid:
             return 0
-        payload = json.dumps(
-            {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        payload = _compact_json({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
         with self._lock:
             self._prune_closed_locked()
             targets = [item for item in self._subscribers if item[3] == fid]
@@ -594,12 +591,27 @@ def check_rfc8707_resource_binding(
     return None
 
 
-def resolve_protocol_version_header(request: Request, negotiated: str | None = None) -> str:
+class _SafeMCPJSONResponse(JSONResponse):
+    """JSONResponse using `_compact_json` so U+2028/U+2029 and lone surrogates never corrupt MCP wire frames."""
+
+    def render(self, content: Any) -> bytes:
+        return _compact_json(content).encode("utf-8")
+
+
+def resolve_protocol_version_header(
+    request: Request,
+    negotiated: str | None = None,
+    *,
+    rt: MCPServerRuntime | None = None,
+) -> str:
     if negotiated:
         return negotiated
     req_hdr = (request.headers.get("mcp-protocol-version") or "").strip()
     if req_hdr in SUPPORTED_MCP_VERSIONS:
         return req_hdr
+    sess_ver = _lookup_session_protocol_version(rt, request)
+    if sess_ver in SUPPORTED_MCP_VERSIONS:
+        return sess_ver
     return SUPPORTED_MCP_VERSIONS[0]
 
 
@@ -771,12 +783,12 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
             )
         if existing_sid and "Mcp-Session-Id" not in out_headers:
             out_headers["Mcp-Session-Id"] = existing_sid
-        out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, neg_ver_batch)
+        out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, neg_ver_batch, rt=rt)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         rt.audit_event(ip, "POST", ep_path, 202 if not responses else 200, {"batch": len(payload), "elapsed_ms": elapsed_ms})
         if not responses:
             return Response(status_code=202, headers=out_headers)
-        return JSONResponse(responses, status_code=200, headers=out_headers)
+        return _SafeMCPJSONResponse(responses, status_code=200, headers=out_headers)
 
     method_name = payload.get("method", "unknown") if isinstance(payload, dict) else "invalid"
 
@@ -807,7 +819,7 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         tool_label = str((payload.get("params") or {}).get("name") or "tool")[:64]
         if existing_sid:
             out_headers["Mcp-Session-Id"] = existing_sid
-        out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, None)
+        out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, None, rt=rt)
         out_headers["X-Accel-Buffering"] = "no"
         out_headers["Connection"] = "keep-alive"
 
@@ -920,13 +932,13 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
         out_headers["Mcp-Session-Id"] = new_sid
     elif existing_sid:
         out_headers["Mcp-Session-Id"] = existing_sid
-    out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, neg_ver)
+    out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, neg_ver, rt=rt)
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     rt.audit_event(ip, "POST", ep_path, 202 if resp_obj is None else 200, {"method": str(method_name)[:64], "elapsed_ms": elapsed_ms})
     if resp_obj is None:
         return Response(status_code=202, headers=out_headers)
-    return JSONResponse(resp_obj, status_code=200, headers=out_headers)
+    return _SafeMCPJSONResponse(resp_obj, status_code=200, headers=out_headers)
 
 
 async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
@@ -951,7 +963,7 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
     if request.method == "HEAD":
         hdrs = dict(cors)
         hdrs["Cache-Control"] = "no-store"
-        hdrs["MCP-Protocol-Version"] = resolve_protocol_version_header(request)
+        hdrs["MCP-Protocol-Version"] = resolve_protocol_version_header(request, rt=rt)
         return Response(status_code=200, headers=hdrs)
 
     accept = (request.headers.get("accept") or "").lower()
@@ -986,7 +998,7 @@ async def handle_mcp_get(rt: MCPServerRuntime, request: Request) -> Response:
             "Cache-Control": "no-cache, no-store",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
-            "MCP-Protocol-Version": resolve_protocol_version_header(request),
+            "MCP-Protocol-Version": resolve_protocol_version_header(request, rt=rt),
         }
     )
     if existing_sid:

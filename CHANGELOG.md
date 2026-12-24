@@ -4,6 +4,22 @@ All notable changes to **GemBridge** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-12-24
+
+### Fixed
+- **Gemini Web Post-Tool Blank Reply Regression & MCP Wire Framing (`gateway/mcp/{dispatch,schemas,transport}.py`, `gateway/security.py`, fixes [#62](https://github.com/mingzi206-gh/GemBridge/issues/62), thanks `@RedPanda-Craft`)**:
+  - Restored out-of-the-box `CallToolResult.structuredContent` emission under `TASK_GATEWAY_MCP_STRUCTURED_CONTENT=auto` for all cloud Web-AI clients (`Gemini Web`, `Claude Web`, `ChatGPT Web`, `Perplexity`, `Meta Muse`) and MCP `>= 2025-06-18` sessions (plus base64-free metadata `structuredContent` on `files_read_image`), eliminating intermittent empty `<message-content>` (`Finished thinking` only) drops on Gemini Web tool-calling turns.
+  - Excluded `/mcp` and `/mcp/ro` from loopback `SafeGZipMiddleware` so Streamable HTTP JSON-RPC and SSE responses always use deterministic UTF-8 `identity` framing behind Tailscale Funnel and Cloudflare Tunnel, escaped `U+2028`/`U+2029` JS line separators and lone UTF-16 surrogates across JSON-RPC and SSE payloads, and pinned negotiated `MCP-Protocol-Version` headers across `POST`/`GET`/`HEAD`.
+
+### Added
+- **Hardened Host RTK Output Compaction Takeover & Built-In Compactor v2 (`gateway/rtk_adapter.py`, `gateway/verify_and_compact.py`, `gateway/routes/exec_jobs.py`, `gateway/jobs_store.py`, `gateway/config.py`, `gateway/context.py`, closes [#61](https://github.com/mingzi206-gh/GemBridge/pull/61), thanks `@JingYao152`)**:
+  - Added optional zero-schema-overhead host [`rtk`](https://github.com/rtk-ai/rtk) output compaction (`TASK_GATEWAY_RTK_COMPACT=auto|off`) across `shell_exec`, `exec_tool`, and `job_submit`/`job_status` (`rtk_used` SQLite persistence, skipping double built-in compaction, `RTK_TEE=0` / `RTK_RECALL=disabled` / `RTK_TELEMETRY_DISABLED=1`, post-run secret redaction, and `compact=false` bypass).
+  - Hardened RTK takeover with `0ms` in-memory CLI prefix pre-filtering, shell-dialect-exact quoting (`powershell` / `cmd` / `posix`), Windows PowerShell built-in alias protection (`ls`, `cat`, `find`, `curl`, etc.), `gh --comments`/`--json`/`api` and `git diff/show/blame/grep/status --porcelain/log -p` lossless exemptions, startup-only `TASK_GATEWAY_RTK_BIN` trust verification across broad `workspace_root`/`extra_roots` and cross-directory package-manager symlinks (`WinGet Links -> Packages`, `Scoop`, `Homebrew`), and transparent runtime fail-open re-execution if `rtk` fails to spawn a subcommand.
+  - Upgraded built-in zero-dependency `verify_and_compact.py` for hosts without `rtk`, adding lossless-commit `git log` compaction, `pip`/`uv`/`npm`/`pnpm` install-noise filtering (preserving 100% of warnings and tracebacks), and `2.5 KB..12 KB` ANSI/progress-bar/spinner stripping.
+- **Dirty-Workspace Safe Worktree Sync, 3-Way Merge, Live Runner Phases & Scope UX (`gateway/worktree_ops.py`, `gateway/collab_dag.py`, `gateway/collab_runner.py`, `gateway/collab_store.py`, `gateway/doctor.py`, `gateway/memory_store.py`, `gateway/project_identity.py`, `gateway/ui_assets/`)**:
+  - Added uncommitted dirty-repo detection (`active_repo_dirty` topbar pill) and automatic baseline snapshot mirroring on `create_task_worktree` so background workers edit against live uncommitted files while objective Judge diffs show only the AI worker's net changes, paired with an all-or-nothing 3-way `git merge-file` working-tree merge on dirty repos (`CRLF`/`LF`-preserving) and plain-language `409 merge_conflict` recovery cards.
+  - Added granular live runner phase tracking (`worktree_prep` -> `worker_running` -> `verifying` -> `self_healing` -> `judging`) with a 4-stage drawer pipeline card and `1s` elapsed ticker, honest 0/1/2+ CLI Judge mode badges (`cross_model` vs `clean_room_same_engine` vs `chat-direct`), `dag_summary` in `collab_board(action='resume')`, `collab.readiness` checks in `gembridge doctor`, and automatic whitespace-to-`_` normalization for project scopes with spaces across all 6 UI locales.
+
 ## [0.13.0] - 2026-12-23
 
 ### Added

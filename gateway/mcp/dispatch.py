@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
-MCP_SERVER_VERSION = str(_PKG_VERSION or "0.13.0")
+MCP_SERVER_VERSION = str(_PKG_VERSION or "0.13.1")
 MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
 MAX_PIPELINE_RETURN_IMAGES = 4
 
@@ -421,14 +421,14 @@ def _should_emit_native_structured_content(
     *,
     rt: MCPServerRuntime | None = None,
 ) -> bool:
-    """Decide whether native MCP tools emit duplicate `structuredContent` alongside `content[0].text`.
+    """Decide whether native MCP tools emit `structuredContent` alongside `content[0].text`.
 
     - `always`: always emit `structuredContent`.
-    - `never`: never emit duplicate `structuredContent` on native tools.
-    - `auto` (default): omit duplicate `structuredContent` for Web-AI clients (Gemini Web,
-      Claude Web, ChatGPT Web, Perplexity, Meta Muse) and pre-structuredContent protocol
-      versions (`2024-11-05`, `2025-03-26`), cutting wire payload ~50% while keeping
-      `structuredContent` intact for local SDK/CLI/test callers.
+    - `never`: never emit `structuredContent` on native tools.
+    - `auto` (default): emit `structuredContent` for all Web-AI clients (Gemini Web,
+      Claude Web, ChatGPT Web, Perplexity, Meta Muse) and modern MCP sessions (`>= 2025-06-18`
+      or stateless calls), omitting it only for non-Web-AI sessions explicitly pinned to
+      pre-structuredContent protocol versions (`2024-11-05`, `2025-03-26`).
     """
     mode = _get_structured_content_mode()
     if mode == "always":
@@ -436,11 +436,14 @@ def _should_emit_native_structured_content(
     if mode == "never":
         return False
 
+    if _classify_mcp_client(request) == "web_ai":
+        return True
+
     proto_ver = _lookup_session_protocol_version(rt, request)
     if proto_ver in _LEGACY_STRUCTURED_CONTENT_VERSIONS:
         return False
 
-    return _classify_mcp_client(request) != "web_ai"
+    return True
 
 
 def _should_coalesce_text_blocks(request: Request) -> bool:
@@ -476,7 +479,7 @@ def _should_coalesce_text_blocks(request: Request) -> bool:
                     host = (urlparse(raw_hdr).hostname or "").strip().lower().rstrip(".")
                 except Exception:
                     host = ""
-                if host == "gemini.google.com" or host.endswith(".gemini.google.com"):
+                if _is_gemini_web_host(host):
                     return True
     return False
 
@@ -920,13 +923,17 @@ async def call_mcp_tool(
         is_err = st >= 400 or (data.get("ok") is False)
         if not is_err and isinstance(data.get("data_base64"), str):
             meta, img_block = _format_image_read_meta_and_block(data)
-            return {
+            img_res: dict[str, Any] = {
                 "content": [
                     {"type": "text", "text": _compact_json(meta)},
                     img_block,
                 ],
                 "isError": False,
             }
+            if _should_emit_native_structured_content(orig_request, rt=rt):
+                img_res["structuredContent"] = meta
+            emit_tool_metrics(rt, name, img_res, meta)
+            return img_res
     elif name == "files_patch":
         if "cleanup_paths" in arguments:
             return tool_err({"ok": False, "status": 400, "error": "'cleanup_paths' is not supported on files_patch"})
@@ -1354,8 +1361,16 @@ async def call_mcp_tool(
                     if handled:
                         if isinstance(bridged_res, dict):
                             out_res = dict(bridged_res)
-                            if not isinstance(out_res.get("content"), list):
+                            raw_blocks = out_res.get("content")
+                            if not isinstance(raw_blocks, list):
                                 out_res["content"] = [{"type": "text", "text": _compact_json(out_res)}]
+                            elif not raw_blocks:
+                                fallback_obj = (
+                                    out_res["structuredContent"]
+                                    if "structuredContent" in out_res
+                                    else {"ok": not bool(out_res.get("isError"))}
+                                )
+                                out_res["content"] = [{"type": "text", "text": _compact_json(fallback_obj)}]
                             out_res.setdefault("isError", False)
                             if _should_coalesce_text_blocks(orig_request):
                                 out_res = _coalesce_result_text_blocks(out_res)

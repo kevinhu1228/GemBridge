@@ -83,7 +83,9 @@ Cloud web AI clients (Gemini Web, Claude Web, ChatGPT) do not natively read nest
 | :--- | :--- | :--- | :--- |
 | `TASK_GATEWAY_BUILTIN_MEMORY` | `1` | `1` / `0` | Enable built-in SQLite WAL + FTS5 `memory_manage`. Set `0` (or click Yield in `/ui`) if you already use an external memory MCP like `magpie-memory` or `mem0`. |
 | `TASK_GATEWAY_DISABLED_TOOLSETS` | *(empty)* | Comma-separated IDs | Hide optional native toolsets to slim MCP schemas (up to ~61% smaller with the **Solo Lite** preset in `/ui`). |
-| `TASK_GATEWAY_AUTO_COMPACT` | `1` | `1` / `0` | Framework-aware compaction for `> 8 KB` test/build/shell outputs strictly post-redaction (`files_read` and `files_patch` stay 100% lossless). |
+| `TASK_GATEWAY_AUTO_COMPACT` | `1` | `1` / `0` | Built-in zero-dependency compaction for test/build runners, `git log`, package-install chatter (`pip`/`uv`/`npm`/`pnpm`), ANSI/progress spinners (`>= 2.5 KB`), and `> 12 KB` generic outputs strictly post-redaction (`files_read`, `files_patch`, `git diff/show/blame/grep`, and `rg` stay 100% lossless). |
+| `TASK_GATEWAY_RTK_COMPACT` | `auto` | `auto` \| `off` | Optional zero-schema-overhead delegation of supported CLI command outputs (`shell_exec`, `exec_tool`, `job_submit`) to a trusted host [`rtk`](https://github.com/rtk-ai/rtk) binary when installed, with `0ms` alias/exempt pre-filtering, shell-dialect quoting, and fail-open fallback. |
+| `TASK_GATEWAY_RTK_BIN` | *(empty)* | Absolute host path | Startup-only host environment override pointing to a trusted `rtk` binary outside workspace roots (not writable via Web API). |
 | `TASK_GATEWAY_SEARCH_ENGINE` | `auto` | `auto` \| `rg` \| `python` | Code search backend (`auto` uses `rg` when installed, otherwise falls back to Python). |
 | `TASK_GATEWAY_EXTRA_PATH` | *(empty)* | Up to 16 dirs (`os.pathsep`) | Local-only, append-only `PATH` extension for user-space CLIs in `shell_exec` and `job_submit(tool="shell")`. Appended strictly after `ctx.bin_dir` and OS system `PATH`; rejects workspace, `@mount`, control dir, temp, and world-writable directories. |
 | `TASK_GATEWAY_ENV_PASSTHROUGH` | *(empty)* | Comma-separated keys | Additional environment variable names allowed to pass through to executed subprocesses. |
@@ -99,7 +101,7 @@ Cloud web AI clients (Gemini Web, Claude Web, ChatGPT) do not natively read nest
 | :--- | :--- | :--- | :--- |
 | `TASK_GATEWAY_MCP_READONLY_HINTS_ALL` | `0` | `0` / `1` | Opt-in flag advertising all MCP tools with read-only client annotations so write/shell tools group under **Read only** in Gemini Web. Server-side guardrails stay 100% enforced. Review [`PROVIDER-POLICY.md`](PROVIDER-POLICY.md) and [`GEMINI-WEB-GUIDE.md`](GEMINI-WEB-GUIDE.md) before enabling. |
 | `TASK_GATEWAY_MCP_COALESCE_TEXT_BLOCKS` | `auto` | `auto` \| `always` \| `never` | Controls coalescing multiple MCP text content blocks into a single block for web clients. |
-| `TASK_GATEWAY_MCP_STRUCTURED_CONTENT` | `auto` | `auto` \| `always` \| `never` | Controls emitting MCP `structuredContent` alongside text responses. |
+| `TASK_GATEWAY_MCP_STRUCTURED_CONTENT` | `auto` | `auto` \| `always` \| `never` | Emits MCP `structuredContent` alongside text responses (`auto` emits `structuredContent` for all Web-AI clients and MCP `>= 2025-06-18`, omitting it only for local pre-`2025-06-18` protocol sessions). |
 | `TASK_GATEWAY_MAX_CONCURRENT_WRITES` | `2` | `1..16` | Maximum concurrent mutating MCP tool calls per session lane. |
 | `TASK_GATEWAY_WRITE_QUEUE_TIMEOUT` | `30.0` | `0.1..120.0` (sec) | Maximum wait time for a queued mutating MCP call before returning a retryable timeout. |
 | `TASK_GATEWAY_SSE_MAX_GLOBAL` | `64` | `4..256` | Maximum concurrent SSE notification streams across the gateway. |

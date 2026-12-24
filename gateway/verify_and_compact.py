@@ -33,18 +33,173 @@ from .security import (
 
 MAX_VERIFY_CMD_CHARS = 2048
 MAX_COMPACT_OUTPUT_CHARS = 4000
+MEDIUM_NOISE_AUTO_COMPACT_MIN_CHARS = 2500
+MEDIUM_NOISE_MIN_SAVED_PCT = 25.0
 _SHELL_META_RE = re.compile(r"[;&|<>`$()\r\n\x00]")
+
+_C1_CSI_RE = re.compile(r"\x9b[0-9;?]*[ -/]*[@-~]")
+_BACKSPACE_OVERSTRIKE_RE = re.compile(r"[^\n\x08]\x08")
+_CTRL_NOISE_RE = re.compile(r"[\x07\x08\x0c\x7f]")
+
+# Standalone ASCII / Unicode progress bars emitted line-by-line when stdout/stderr is a pipe.
+_PROGRESS_BAR_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"[━╸╺─█▉▊▋▌▍▎▏░▒▓]{6,}(?:\s+[\d./]+\s*(?:[kKmMgGtT]?i?B|%|it/s|B/s|s|eta\b).*)?"
+    r"|(?:[^\n|]{1,80}:\s*)?\d{1,3}%\|[█▉▊▋▌▍▎▏░▒▓#=\- >]{4,}\|.*"
+    r"|\[[#=\->.\s]{8,}\]\s*\d{1,3}(?:\.\d+)?%.*"
+    r"|\d+[kKmMgG]?\s+(?:\.{5,}\s+)+\d{1,3}%\s+.*"
+    r"|Progress:\s+resolved\s+\d+.*(?<!done)"
+    r")\s*$"
+)
+_SPINNER_FRAME_LINE_RE = re.compile(
+    r"^\s*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|\[[|/\-\\]\])\s+(.+?)\s*$"
+)
+_CODE_OR_TRACE_PREFIX_RE = re.compile(
+    r"^\s*(?:File \"|Traceback |at |\d+\s*\||[+\-?]\s|@@ |diff --git |E\s+|>\s+)"
+)
+
+_GIT_COMMIT_HDR_RE = re.compile(r"^commit ([0-9a-f]{7,40})(?:\s+\(([^)]*)\))?\s*$")
+_GIT_DIFF_HUNK_RE = re.compile(r"(?m)^(?:diff --git |@@ -\d+)")
+_GIT_STAT_SUMMARY_RE = re.compile(
+    r"^\s*(\d+)\s+files?\s+changed(?:,\s*(\d+)\s+insertions?\(\+\))?(?:,\s*(\d+)\s+deletions?\(-\))?\s*$"
+)
+_MONTH_MAP: dict[str, str] = {
+    "jan": "01",
+    "feb": "02",
+    "mar": "03",
+    "apr": "04",
+    "may": "05",
+    "jun": "06",
+    "jul": "07",
+    "aug": "08",
+    "sep": "09",
+    "oct": "10",
+    "nov": "11",
+    "dec": "12",
+}
+
+_PKG_INSTALL_SIGNAL_RE = re.compile(
+    r"(?m)^(?:"
+    r"Collecting \S+"
+    r"|Requirement already satisfied: \S+"
+    r"|Installing collected packages:"
+    r"|Successfully installed \S+"
+    r"|(?:Resolved|Prepared|Installed|Audited) \d+ packages? in [0-9.]+m?s"
+    r"|added \d+ packages?(?:, and audited \d+ packages?)? in [0-9.]+"
+    r"|up to date, audited \d+ packages? in [0-9.]+"
+    r"|Packages:\s+\+\d+"
+    r")"
+)
+_MEDIUM_NOISE_SHELL_CMD_RE = re.compile(
+    r"(?:^|[;&|\n])\s*(?:&\s*)?"
+    r"(?:"
+    r"git(?:\.exe)?\s+(?:(?:--no-pager|--no-optional-locks|-P|-C[^\s;&|]+|(?:-C|-c)\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+))\s+)*log(?:\s|$)"
+    r"|(?:(?:python|python3|py)(?:\.exe)?\s+-m\s+)?pip3?(?:\.exe)?\s+install\b"
+    r"|uv(?:\.exe)?\s+(?:pip\s+install|sync|add)\b"
+    r"|(?:npm|pnpm|yarn|bun)(?:\.(?:cmd|exe|bat))?\s+(?:install|i|ci|add)\b"
+    r"|poetry(?:\.exe)?\s+(?:install|add|update)\b"
+    r"|cargo(?:\.exe)?\s+(?:build|check|test|clippy)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def has_terminal_progress_noise(raw: str) -> bool:
+    """Return True when `raw` carries ANSI/C1 escapes, CR overwrites, progress bars, or spinner spam."""
+    if not raw:
+        return False
+    if "\x1b" in raw or "\x9b" in raw or "\x08" in raw:
+        return True
+    norm_cr = raw.replace("\r\n", "\n")
+    if "\r" in norm_cr:
+        return True
+    spinner_hits = 0
+    bar_hits = 0
+    for ln in norm_cr.split("\n"):
+        if _PROGRESS_BAR_LINE_RE.match(ln):
+            bar_hits += 1
+            if bar_hits >= 2:
+                return True
+        elif _SPINNER_FRAME_LINE_RE.match(ln):
+            spinner_hits += 1
+            if spinner_hits >= 3:
+                return True
+    return False
+
+
+def _strip_extra_terminal_escapes(text: str) -> str:
+    out = code_tools.clean_terminal_output(text)
+    if "\x9b" in out:
+        out = _C1_CSI_RE.sub("", out)
+    if "\x08" in out:
+        prev = None
+        while out != prev and "\x08" in out:
+            prev = out
+            out = _BACKSPACE_OVERSTRIKE_RE.sub("", out)
+    if any(c in out for c in ("\x07", "\x08", "\x0c", "\x7f")):
+        out = _CTRL_NOISE_RE.sub("", out)
+    return out
 
 
 def _clean_lines(raw: str) -> list[str]:
     if not raw:
         return []
-    cleaned = code_tools.clean_terminal_output(raw)
-    return [ln.rstrip() for ln in cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    cleaned = _strip_extra_terminal_escapes(raw)
+    raw_lines = [ln.rstrip() for ln in cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+
+    # Pass 1: Drop standalone ASCII/Unicode progress bars and collapse multi-line spinner frame runs.
+    stage1: list[str] = []
+    pending_spinner: str | None = None
+    spinner_run_count = 0
+    for ln in raw_lines:
+        if _PROGRESS_BAR_LINE_RE.match(ln):
+            continue
+        m_sp = _SPINNER_FRAME_LINE_RE.match(ln)
+        if m_sp is not None:
+            pending_spinner = m_sp.group(1).strip()
+            spinner_run_count += 1
+            continue
+        if pending_spinner is not None:
+            # Emit collapsed final spinner message only if it was a single status line not echoed next
+            if spinner_run_count == 1 and pending_spinner and pending_spinner not in ln:
+                stage1.append(pending_spinner)
+            pending_spinner = None
+            spinner_run_count = 0
+        stage1.append(ln)
+    if pending_spinner is not None and spinner_run_count == 1:
+        stage1.append(pending_spinner)
+
+    # Pass 2: Collapse runs of >=3 identical consecutive non-empty non-code/non-trace noise lines.
+    out_lines: list[str] = []
+    i = 0
+    n = len(stage1)
+    while i < n:
+        cur = stage1[i]
+        s = cur.strip()
+        if not s or _BANNER_LINE_RE.match(s) or _CODE_OR_TRACE_PREFIX_RE.match(cur):
+            out_lines.append(cur)
+            i += 1
+            continue
+        j = i + 1
+        while j < n and stage1[j] == cur:
+            j += 1
+        run_len = j - i
+        if run_len >= 3:
+            out_lines.append(f"{cur} [x{run_len}]")
+        else:
+            out_lines.extend(stage1[i:j])
+        i = j
+    return out_lines
 
 
 def _detect_framework(tool: str, combined: str) -> str:
     t = (tool or "").strip().lower()
+    if (
+        re.search(r"(?m)^commit [0-9a-f]{7,40}(?:\s+\([^)]*\))?\s*$", combined)
+        and re.search(r"(?m)^(?:Author|Date|Merge):\s+", combined)
+        and not _GIT_DIFF_HUNK_RE.search(combined)
+    ):
+        return "git_log"
     if (
         t == "pytest"
         or "=== test session starts ===" in combined
@@ -66,7 +221,52 @@ def _detect_framework(tool: str, combined: str) -> str:
         return "tsc"
     if t in ("npm_test", "bun_test") or re.search(r"(?m)^\s*(FAIL|PASS)\s+\S+", combined):
         return "npm"
+    if _PKG_INSTALL_SIGNAL_RE.search(combined):
+        return "pkg_install"
     return "generic"
+
+
+def is_medium_noise_auto_compact_candidate(
+    tool: str,
+    command_or_args: str | list[str] | tuple[str, ...],
+    stdout: str,
+    stderr: str,
+) -> bool:
+    """
+    Return True when a 2.5 KB..12 KB output on a host WITHOUT `rtk` comes from a known high-noise
+    command (`git log`, package install, allowlisted test/build runner, or progress-bar spam).
+
+    Preserves 100% lossless behavior on clean generic script outputs (<12 KB), short outputs (<2.5 KB),
+    and lossless commands (`git diff/show/blame/grep/status/ls-files`, `git log -p`, `rg`).
+    """
+    out_s = stdout or ""
+    err_s = stderr or ""
+    total = len(out_s) + len(err_s)
+    if total < MEDIUM_NOISE_AUTO_COMPACT_MIN_CHARS:
+        return False
+    combined = f"{out_s}\n{err_s}"
+    if _GIT_DIFF_HUNK_RE.search(combined):
+        return False
+
+    t = (tool or "").strip().lower()
+    if t in ("pytest", "go_test", "cargo_check", "npm_test", "bun_test"):
+        return True
+    if t == "git":
+        args_list = list(command_or_args) if isinstance(command_or_args, (list, tuple)) else []
+        for tok in args_list:
+            s_tok = str(tok).strip().lower()
+            if s_tok in ("-p", "--patch", "-u", "--raw") or str(tok).strip().startswith("-L"):
+                return False
+        fw_git = _detect_framework("git", combined)
+        return fw_git == "git_log"
+
+    if isinstance(command_or_args, str) and _MEDIUM_NOISE_SHELL_CMD_RE.search(command_or_args):
+        low_cmd = command_or_args.lower()
+        if "git" in low_cmd and "log" in low_cmd and re.search(r"(?:^|\s)(?:-p|--patch|-L|--raw)(?:\s|$)", command_or_args):
+            return False
+        return True
+
+    return has_terminal_progress_noise(combined)
 
 
 _REDACTED_MARKER_RE = exec_policy._REDACTED_MARKER_RE
@@ -604,12 +804,175 @@ def _compact_tsc_or_npm(lines: list[str], exit_code: int, max_chars: int) -> str
     return _join_head_tail_bounded(kept or non_empty[-35:], max_chars, head_ratio=0.55, marker_hint="")
 
 
+def _format_git_date_short(raw_date: str) -> str:
+    s = raw_date.strip()
+    m_iso = re.match(r"^(\d{4}-\d{2}-\d{2})\b", s)
+    if m_iso:
+        return m_iso.group(1)
+    # Standard Git format: `Tue Dec 22 23:30:19 2026 +0800`
+    m_git = re.match(r"^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+[\d:]+\s+(\d{4})\b", s)
+    if m_git:
+        mm = _MONTH_MAP.get(m_git.group(1).lower(), "")
+        if mm:
+            return f"{m_git.group(3)}-{mm}-{int(m_git.group(2)):02d}"
+    # RFC2822 format: `Tue, 22 Dec 2026 23:30:19 +0800`
+    m_rfc = re.match(r"^(?:[A-Za-z]{3},\s+)?(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\b", s)
+    if m_rfc:
+        mm = _MONTH_MAP.get(m_rfc.group(2).lower(), "")
+        if mm:
+            return f"{m_rfc.group(3)}-{mm}-{int(m_rfc.group(1)):02d}"
+    return s[:10]
+
+
+def _compact_git_log(lines: list[str], exit_code: int, max_chars: int) -> str:
+    """Distill verbose multi-commit `git log` into 1 crisp summary line per commit without dropping commits."""
+    if exit_code != 0:
+        return _compact_generic(lines, exit_code, max_chars)
+
+    entries: list[str] = []
+    cur_sha = ""
+    cur_refs = ""
+    cur_author = ""
+    cur_date = ""
+    cur_subject = ""
+    cur_stat = ""
+    in_headers = False
+
+    def _flush_commit() -> None:
+        if not cur_sha:
+            return
+        sha_short = cur_sha[:10]
+        ref_part = f" ({cur_refs})" if cur_refs else ""
+        meta_parts = [p for p in (cur_date, cur_author) if p]
+        meta_str = f" [{' '.join(meta_parts)}]" if meta_parts else ""
+        subj = cur_subject or "(no message)"
+        stat_str = f" ({cur_stat})" if cur_stat else ""
+        entries.append(f"{sha_short}{ref_part}{meta_str}: {subj}{stat_str}")
+
+    for ln in lines:
+        m_hdr = _GIT_COMMIT_HDR_RE.match(ln.strip())
+        if m_hdr is not None:
+            _flush_commit()
+            cur_sha = m_hdr.group(1)
+            cur_refs = (m_hdr.group(2) or "").strip()
+            cur_author = ""
+            cur_date = ""
+            cur_subject = ""
+            cur_stat = ""
+            in_headers = True
+            continue
+        if not cur_sha:
+            continue
+        if in_headers:
+            if not ln.strip():
+                in_headers = False
+                continue
+            if ln.startswith("Author:"):
+                raw_a = ln[len("Author:") :].strip()
+                cur_author = raw_a.split("<", 1)[0].strip() or raw_a
+                continue
+            if ln.startswith("Date:"):
+                cur_date = _format_git_date_short(ln[len("Date:") :])
+                continue
+            if ln.startswith("Merge:"):
+                continue
+            in_headers = False
+
+        s = ln.strip()
+        if not s:
+            continue
+        m_stat = _GIT_STAT_SUMMARY_RE.match(s)
+        if m_stat is not None:
+            files_n = m_stat.group(1)
+            ins_n = m_stat.group(2) or "0"
+            del_n = m_stat.group(3) or "0"
+            cur_stat = f"{files_n}f +{ins_n}/-{del_n}"
+            continue
+        if not cur_subject and (ln.startswith("    ") or ln.startswith("\t")):
+            cur_subject = s
+
+    _flush_commit()
+    if not entries:
+        return _compact_generic(lines, exit_code, max_chars)
+    return _join_head_tail_bounded(entries, max_chars, head_ratio=0.6, marker_hint="; pass compact=false for full git log")
+
+
+def _compact_pkg_install(lines: list[str], exit_code: int, max_chars: int) -> str:
+    """Compact noisy pip/uv/npm/pnpm/yarn install output while keeping 100% of warnings, errors, and summaries."""
+    non_empty = [ln for ln in lines if ln.strip()]
+    if not non_empty:
+        return ""
+
+    noise_prefixes = (
+        "Downloading ",
+        "Using cached ",
+        "Getting requirements to build ",
+        "Preparing metadata ",
+        "Preparing wheel metadata",
+        "Building wheel for ",
+        "Created wheel for ",
+        "Stored in directory:",
+        "Installing build dependencies",
+    )
+
+    if exit_code != 0:
+        kept_fail: list[str] = []
+        for ln in non_empty:
+            s = ln.strip()
+            if s.startswith(noise_prefixes) or s.startswith("Requirement already satisfied:"):
+                continue
+            kept_fail.append(ln)
+        return _join_head_tail_bounded(kept_fail or non_empty[-35:], max_chars, head_ratio=0.45)
+
+    kept_ok: list[str] = []
+    satisfied_count = 0
+    collecting_count = 0
+    uv_pkg_lines: list[str] = []
+
+    for ln in non_empty:
+        s = ln.strip()
+        if s.startswith("Requirement already satisfied:"):
+            satisfied_count += 1
+            continue
+        if s.startswith("Collecting "):
+            collecting_count += 1
+            continue
+        if s.startswith(noise_prefixes):
+            continue
+        if "packages are looking for funding" in s or "package is looking for funding" in s or "run `npm fund`" in s:
+            continue
+        if s.startswith(("npm notice", "pnpm notice")):
+            continue
+        if re.match(r"^[+~-]\s+[A-Za-z0-9_.-]+==\S+$", s):
+            uv_pkg_lines.append(ln)
+            continue
+        kept_ok.append(ln)
+
+    summary_lines: list[str] = []
+    if collecting_count:
+        summary_lines.append(f"[collected {collecting_count} packages]")
+    if satisfied_count:
+        summary_lines.append(f"[{satisfied_count} requirements already satisfied]")
+    summary_lines.extend(kept_ok)
+    if uv_pkg_lines:
+        if len(uv_pkg_lines) <= 10:
+            summary_lines.extend(uv_pkg_lines)
+        else:
+            summary_lines.extend(uv_pkg_lines[:6])
+            summary_lines.append(f"  ... [{len(uv_pkg_lines) - 8} more installed package entries] ...")
+            summary_lines.extend(uv_pkg_lines[-2:])
+
+    return _join_head_tail_bounded(summary_lines or non_empty[-8:], max_chars, head_ratio=0.4, marker_hint="")
+
+
 def _compact_generic(lines: list[str], exit_code: int, max_chars: int, raw_combined: str = "") -> str:
     stripped = (raw_combined or "").strip()
+    cleaned_joined = "\n".join(lines).strip()
+    json_probe = cleaned_joined or stripped
     # Preserve structured JSON payloads (never slice off the top of valid JSON!)
-    if stripped and stripped[0] in ("{", "["):
+    if json_probe and json_probe[0] in ("{", "["):
         try:
-            parsed = json.loads(stripped)
+            parsed = json.loads(json_probe)
             minified = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
             if len(minified) <= max_chars:
                 return minified
@@ -627,9 +990,14 @@ def _compact_generic(lines: list[str], exit_code: int, max_chars: int, raw_combi
     if not non_empty:
         return ""
     if exit_code == 0:
+        # If ANSI escapes, CR spinners, or progress bars were stripped, prefer cleaned output over raw spam.
+        had_noise = has_terminal_progress_noise(raw_combined) or (
+            len(cleaned_joined) + 4 < len(stripped) and len(non_empty) < len(stripped.splitlines())
+        )
+        short_candidate = cleaned_joined if had_noise else stripped
         # Never chop short healthy outputs that already fit comfortably within the budget.
-        if stripped and len(stripped) <= min(max_chars, 2400):
-            return stripped
+        if short_candidate and len(short_candidate) <= min(max_chars, 2400):
+            return short_candidate
         return _join_head_tail_bounded(
             non_empty,
             max_chars,
@@ -704,7 +1072,9 @@ def compact_command_output(
         }
 
     lines = _clean_lines(combined)
-    if fw == "pytest":
+    if fw == "git_log":
+        summary = _compact_git_log(lines, exit_code, cap)
+    elif fw == "pytest":
         summary = _compact_pytest(lines, exit_code, cap)
     elif fw == "unittest":
         summary = _compact_unittest(lines, exit_code, cap)
@@ -714,6 +1084,8 @@ def compact_command_output(
         summary = _compact_cargo(lines, exit_code, cap)
     elif fw in ("tsc", "npm"):
         summary = _compact_tsc_or_npm(lines, exit_code, cap)
+    elif fw == "pkg_install":
+        summary = _compact_pkg_install(lines, exit_code, cap)
     else:
         summary = _compact_generic(lines, exit_code, cap, raw_combined=combined)
 

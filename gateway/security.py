@@ -703,9 +703,17 @@ _GZIP_NO_BODY_STATUSES = frozenset({202, 204, 304})
 
 
 def _is_breach_excluded_path(path: str) -> bool:
-    """BREACH (CVE-2013-3587) & SSE denylist: never compress secrets/CSRF/HTML/event streams."""
+    """BREACH (CVE-2013-3587), MCP Streamable HTTP & SSE denylist.
+
+    Never compress secrets, CSRF/HTML, event streams, or `/mcp` JSON-RPC responses
+    (zero 127.0.0.1 loopback gain, avoids bimodal Content-Encoding: gzip middlebox
+    framing bugs across tunnels and cloud Web-AI MCP connectors, and eliminates
+    cross-layer compression side channels on authenticated workspace file outputs).
+    """
     return (
-        path == "/ui"
+        path == "/mcp"
+        or path.startswith("/mcp/")
+        or path == "/ui"
         or path.startswith("/ui/")
         or path == "/oauth"
         or path.startswith("/oauth/")

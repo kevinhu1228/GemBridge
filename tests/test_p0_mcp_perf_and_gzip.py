@@ -353,10 +353,8 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                             body = json.loads(raw.decode("utf-8"))
                             self.assertIn("structuredContent", body["result"], label)
                             self.assertEqual(body["result"]["structuredContent"]["path"], "sample.py")
-                            if label == "static_bearer":
-                                sdk_wire_len = len(raw)
 
-                        # 2. Gemini Web / Claude Web / ChatGPT Web omit duplicate structuredContent (~50% smaller wire!)
+                        # 2. Gemini Web / Claude Web / ChatGPT Web ALSO preserve structuredContent under auto (Issue #62 fix)
                         for label, bearer in (
                             ("gemini_web", gemini_tok),
                             ("claude_web", claude_web_tok),
@@ -367,22 +365,29 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                             )
                             self.assertEqual(st, 200)
                             body = json.loads(raw.decode("utf-8"))
-                            self.assertNotIn("structuredContent", body["result"], label)
+                            self.assertIn("structuredContent", body["result"], label)
+                            self.assertEqual(body["result"]["structuredContent"]["path"], "sample.py")
                             parsed_txt = json.loads(body["result"]["content"][0]["text"])
                             self.assertEqual(parsed_txt["path"], "sample.py")
-                            self.assertLess(len(raw), int(sdk_wire_len * 0.65), label)
 
-                        # 3. Perplexity / Meta Muse Origin & legacy protocol versions omit duplicate structuredContent
-                        for extra_hdr in (
+                        # 3. Perplexity / Meta Muse Origin keep structuredContent; legacy non-Web-AI protocol versions omit it
+                        for web_hdr in (
                             {"Origin": "https://www.perplexity.ai"},
                             {"Referer": "https://muse.meta.com/session/1"},
+                        ):
+                            hdrs = {"Authorization": f"Bearer {tok}", **web_hdr}
+                            st, _, body = await _asgi_json(app, "POST", "/mcp", payload=read_req, headers=hdrs)
+                            self.assertEqual(st, 200)
+                            self.assertIn("structuredContent", body["result"], web_hdr)
+
+                        for legacy_hdr in (
                             {"MCP-Protocol-Version": "2024-11-05"},
                             {"MCP-Protocol-Version": "2025-03-26"},
                         ):
-                            hdrs = {"Authorization": f"Bearer {tok}", **extra_hdr}
+                            hdrs = {"Authorization": f"Bearer {tok}", **legacy_hdr}
                             st, _, body = await _asgi_json(app, "POST", "/mcp", payload=read_req, headers=hdrs)
                             self.assertEqual(st, 200)
-                            self.assertNotIn("structuredContent", body["result"], extra_hdr)
+                            self.assertNotIn("structuredContent", body["result"], legacy_hdr)
 
                         # 4. Negotiated legacy protocolVersion in initialize carries over via Mcp-Session-Id
                         st_i, h_i, _ = await _asgi_json(
@@ -399,7 +404,7 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                         )
                         self.assertEqual(st_i, 200)
                         sid_leg = h_i["mcp-session-id"]
-                        st_l, _, body_l = await _asgi_json(
+                        st_l, h_l, body_l = await _asgi_json(
                             app,
                             "POST",
                             "/mcp",
@@ -407,12 +412,17 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                             headers={"Authorization": f"Bearer {tok}", "Mcp-Session-Id": sid_leg},
                         )
                         self.assertEqual(st_l, 200)
+                        self.assertEqual(h_l.get("mcp-protocol-version"), "2025-03-26")
                         self.assertNotIn("structuredContent", body_l["result"])
 
                     # 5. Env overrides: always & never
                     with mock.patch.dict(os.environ, {"TASK_GATEWAY_MCP_STRUCTURED_CONTENT": "always"}):
                         st_a, _, body_a = await _asgi_json(
-                            app, "POST", "/mcp", payload=read_req, headers={"Authorization": f"Bearer {gemini_tok}"}
+                            app,
+                            "POST",
+                            "/mcp",
+                            payload=read_req,
+                            headers={"Authorization": f"Bearer {tok}", "MCP-Protocol-Version": "2025-03-26"},
                         )
                         self.assertEqual(st_a, 200)
                         self.assertIn("structuredContent", body_a["result"])
@@ -476,7 +486,7 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                         on_tool_result=lambda n, out_c, *_rest: metrics_log.append((n, out_c)),
                     )
                     hub_app = Starlette(routes=routes)
-                    with mock.patch.dict(os.environ, {"TASK_GATEWAY_MCP_STRUCTURED_CONTENT": "auto"}):
+                    with mock.patch.dict(os.environ, {"TASK_GATEWAY_MCP_STRUCTURED_CONTENT": "never"}):
                         st_u, _, body_u = await _asgi_json(
                             hub_app,
                             "POST",
@@ -488,27 +498,31 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                         self.assertEqual(body_u["result"]["structuredContent"], upstream_sc)
                         self.assertEqual(seen_include_sc[-1], False)
 
+                    with mock.patch.dict(os.environ, {"TASK_GATEWAY_MCP_STRUCTURED_CONTENT": "auto"}):
+                        st_u2, _, body_u2 = await _asgi_json(
+                            hub_app,
+                            "POST",
+                            "/mcp",
+                            payload={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "hub__upstream", "arguments": {}}},
+                            headers={"Authorization": f"Bearer {gemini_tok}"},
+                        )
+                        self.assertEqual(st_u2, 200)
+                        self.assertEqual(body_u2["result"]["structuredContent"], upstream_sc)
+                        self.assertEqual(seen_include_sc[-1], True)
+
                         # Authorize mcp_hub_call_ro on /mcp/ro
                         st_ro, _, body_ro = await _asgi_json(
                             hub_app,
                             "POST",
                             "/mcp/ro",
-                            payload={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mcp_hub_call_ro", "arguments": {}}},
+                            payload={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mcp_hub_call_ro", "arguments": {}}},
                             headers={"Authorization": f"Bearer {tok}"},
                         )
                         self.assertEqual(st_ro, 200)
                         self.assertFalse(body_ro["result"]["isError"])
 
-                        # emit_tool_metrics accounts for structuredContent wire chars when present
+                        # emit_tool_metrics accounts for structuredContent wire chars when present vs omitted on legacy proto
                         metrics_log.clear()
-                        await _asgi_json(
-                            hub_app,
-                            "POST",
-                            "/mcp",
-                            payload={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "workspace_spec", "arguments": {}}},
-                            headers={"Authorization": f"Bearer {tok}"},
-                        )
-                        sdk_chars = metrics_log[-1][1]
                         await _asgi_json(
                             hub_app,
                             "POST",
@@ -516,8 +530,16 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                             payload={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "workspace_spec", "arguments": {}}},
                             headers={"Authorization": f"Bearer {gemini_tok}"},
                         )
-                        web_chars = metrics_log[-1][1]
-                        self.assertGreaterEqual(sdk_chars, web_chars * 2 - 5)
+                        sc_on_chars = metrics_log[-1][1]
+                        await _asgi_json(
+                            hub_app,
+                            "POST",
+                            "/mcp",
+                            payload={"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "workspace_spec", "arguments": {}}},
+                            headers={"Authorization": f"Bearer {tok}", "MCP-Protocol-Version": "2025-03-26"},
+                        )
+                        sc_off_chars = metrics_log[-1][1]
+                        self.assertGreaterEqual(sc_on_chars, sc_off_chars * 2 - 5)
                         self.assertTrue(observed_pre_auth and all(observed_pre_auth))
 
                 asyncio.run(_run())
@@ -548,47 +570,60 @@ class TestP0McpPerfAndGzip(unittest.TestCase):
                 self.assertTrue(hasattr(security, "SafeGZipMiddleware"), "SafeGZipMiddleware must exist on gateway.security")
 
                 async def _run() -> None:
-                    # 1. tools/list compressed by >70% with headers preserved
-                    tl_payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
-                    st_raw, _, raw_tl = await _asgi_raw(
-                        app, "POST", "/mcp", payload=tl_payload, headers={"Authorization": f"Bearer {tok}"}
+                    # 1. REST JSON (/v1/files/read) compressed by >70% with headers preserved
+                    rest_read = {"path": "big.py", "start_line": 1, "end_line": 350}
+                    st_raw, _, raw_rest = await _asgi_raw(
+                        app, "POST", "/v1/files/read", payload=rest_read, headers={"Authorization": f"Bearer {tok}"}
                     )
-                    st_gz, hdrs_gz, gz_tl = await _asgi_raw(
+                    st_gz, hdrs_gz, gz_rest = await _asgi_raw(
                         app,
                         "POST",
-                        "/mcp",
-                        payload=tl_payload,
+                        "/v1/files/read",
+                        payload=rest_read,
                         headers={"Authorization": f"Bearer {tok}", "Accept-Encoding": "gzip, deflate"},
                     )
                     self.assertEqual(st_raw, 200)
                     self.assertEqual(st_gz, 200)
                     self.assertEqual(hdrs_gz.get("content-encoding"), "gzip")
                     self.assertIn("accept-encoding", hdrs_gz.get("vary", "").lower())
-                    self.assertIn("mcp-protocol-version", hdrs_gz)
-                    self.assertLess(len(gz_tl), int(len(raw_tl) * 0.30), f"Expected >70% gzip savings: {len(gz_tl)} vs {len(raw_tl)}")
-                    self.assertEqual(json.loads(gzip.decompress(gz_tl).decode("utf-8")), json.loads(raw_tl.decode("utf-8")))
+                    self.assertLess(
+                        len(gz_rest),
+                        int(len(raw_rest) * 0.30),
+                        f"Expected >70% gzip savings: {len(gz_rest)} vs {len(raw_rest)}",
+                    )
+                    self.assertEqual(json.loads(gzip.decompress(gz_rest).decode("utf-8")), json.loads(raw_rest.decode("utf-8")))
 
-                    # 2. files_read JSON compressed by >70%
+                    # 2. /mcp and /mcp/ro Streamable HTTP JSON-RPC strictly bypass SafeGZipMiddleware (Issue #62 fix)
+                    for ep_path in ("/mcp", "/mcp/ro"):
+                        tl_payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+                        st_tl, hdrs_tl, raw_tl = await _asgi_raw(
+                            app,
+                            "POST",
+                            ep_path,
+                            payload=tl_payload,
+                            headers={"Authorization": f"Bearer {tok}", "Accept-Encoding": "gzip, deflate"},
+                        )
+                        self.assertEqual(st_tl, 200)
+                        self.assertNotIn("content-encoding", hdrs_tl, f"{ep_path} must not be gzipped on loopback")
+                        self.assertIn("mcp-protocol-version", hdrs_tl)
+                        self.assertIn("tools", json.loads(raw_tl.decode("utf-8"))["result"])
+
                     fr_payload = {
                         "jsonrpc": "2.0",
                         "id": 2,
                         "method": "tools/call",
                         "params": {"name": "files_read", "arguments": {"path": "big.py", "start_line": 1, "end_line": 350}},
                     }
-                    _, _, raw_fr = await _asgi_raw(
-                        app, "POST", "/mcp", payload=fr_payload, headers={"Authorization": f"Bearer {tok}"}
-                    )
-                    st_fr_gz, hdrs_fr_gz, gz_fr = await _asgi_raw(
+                    st_fr, hdrs_fr, raw_fr = await _asgi_raw(
                         app,
                         "POST",
                         "/mcp",
                         payload=fr_payload,
                         headers={"Authorization": f"Bearer {tok}", "Accept-Encoding": "gzip"},
                     )
-                    self.assertEqual(st_fr_gz, 200)
-                    self.assertEqual(hdrs_fr_gz.get("content-encoding"), "gzip")
-                    self.assertLess(len(gz_fr), int(len(raw_fr) * 0.30), f"Expected >70% gzip savings: {len(gz_fr)} vs {len(raw_fr)}")
-                    self.assertEqual(json.loads(gzip.decompress(gz_fr).decode("utf-8")), json.loads(raw_fr.decode("utf-8")))
+                    self.assertEqual(st_fr, 200)
+                    self.assertNotIn("content-encoding", hdrs_fr)
+                    self.assertEqual(json.loads(raw_fr.decode("utf-8"))["result"]["structuredContent"]["path"], "big.py")
 
                     # 3. GET /mcp SSE bypasses gzip completely
                     st_sse, hdrs_sse, body_sse = await _asgi_raw(

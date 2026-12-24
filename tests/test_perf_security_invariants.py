@@ -525,12 +525,12 @@ class TestPerfSecurityInvariants(unittest.TestCase):
 
         async def _dummy_app(scope, receive, send):
             path = scope["path"]
-            if path == "/mcp":
+            if path == "/v1/items":
                 resp = JSONResponse(
                     big_json_obj,
                     headers={"Vary": "Cookie", "ETag": '"strong123"'},
                 )
-            elif path == "/mcp-weak-etag":
+            elif path == "/v1/items-weak-etag":
                 resp = JSONResponse(
                     big_json_obj,
                     headers={"ETag": 'W/"alreadyweak"', "Vary": "Accept-Encoding"},
@@ -549,7 +549,7 @@ class TestPerfSecurityInvariants(unittest.TestCase):
                     yield b'"}'
 
                 resp = StreamingResponse(_gen_json(), media_type="application/json")
-            elif path in ("/oauth/authorize", "/oauth/token", "/_local/api/token", "/_local/api/auth/login"):
+            elif path in ("/mcp", "/mcp/ro", "/oauth/authorize", "/oauth/token", "/_local/api/token", "/_local/api/auth/login"):
                 resp = JSONResponse(big_json_obj)
             elif path == "/ui":
                 resp = HTMLResponse("<html>" + ("A" * 2048) + "</html>", headers={"Vary": "Cookie"})
@@ -568,9 +568,9 @@ class TestPerfSecurityInvariants(unittest.TestCase):
         wrapped = security.SafeGZipMiddleware(_dummy_app)
 
         async def _run():
-            # 1. Compresses >=1024B JSON, rewrites Content-Length, appends Vary, weakens strong ETag
+            # 1. Compresses >=1024B allowlisted REST JSON, rewrites Content-Length, appends Vary, weakens strong ETag
             st, hdrs, body = await _run_asgi_request(
-                wrapped, path="/mcp", headers=[(b"accept-encoding", b"deflate, gzip;q=0.8")]
+                wrapped, path="/v1/items", headers=[(b"accept-encoding", b"deflate, gzip;q=0.8")]
             )
             self.assertEqual(st, 200)
             self.assertEqual(hdrs.get("content-encoding"), ["gzip"])
@@ -582,7 +582,7 @@ class TestPerfSecurityInvariants(unittest.TestCase):
 
             # 2. Weak ETag stays weak (no W/W/) & existing Vary: Accept-Encoding not duplicated
             st, hdrs, body = await _run_asgi_request(
-                wrapped, path="/mcp-weak-etag", headers=[(b"accept-encoding", b"gzip")]
+                wrapped, path="/v1/items-weak-etag", headers=[(b"accept-encoding", b"gzip")]
             )
             self.assertEqual(hdrs.get("content-encoding"), ["gzip"])
             self.assertEqual(hdrs["etag"], ['W/"alreadyweak"'])
@@ -595,24 +595,32 @@ class TestPerfSecurityInvariants(unittest.TestCase):
             self.assertEqual(hdrs.get("content-encoding"), ["gzip"])
             self.assertIn("console.log", gzip.decompress(body).decode("utf-8"))
 
-            # 4. BREACH denylist paths MUST NEVER be compressed
-            for breach_path in ("/oauth/authorize", "/oauth/token", "/_local/api/token", "/_local/api/auth/login", "/ui"):
+            # 4. BREACH & MCP Streamable HTTP denylist paths MUST NEVER be compressed
+            for breach_path in (
+                "/mcp",
+                "/mcp/ro",
+                "/oauth/authorize",
+                "/oauth/token",
+                "/_local/api/token",
+                "/_local/api/auth/login",
+                "/ui",
+            ):
                 st, hdrs, body = await _run_asgi_request(
                     wrapped, path=breach_path, headers=[(b"accept-encoding", b"gzip")]
                 )
                 self.assertEqual(st, 200)
-                self.assertNotIn("content-encoding", hdrs, f"BREACH path {breach_path} MUST NOT be compressed!")
+                self.assertNotIn("content-encoding", hdrs, f"Excluded path {breach_path} MUST NOT be compressed!")
 
             # 5. SSE, chunked more_body=True, HEAD, 202, 304, <1024B, pre-encoded, and gzip;q=0 bypassed
             for case_name, kwargs in (
                 ("sse", {"path": "/sse", "headers": [(b"accept-encoding", b"gzip")]}),
                 ("chunked", {"path": "/chunked-json", "headers": [(b"accept-encoding", b"gzip")]}),
-                ("head", {"method": "HEAD", "path": "/mcp", "headers": [(b"accept-encoding", b"gzip")]}),
+                ("head", {"method": "HEAD", "path": "/v1/items", "headers": [(b"accept-encoding", b"gzip")]}),
                 ("202", {"path": "/status-202", "headers": [(b"accept-encoding", b"gzip")]}),
                 ("304", {"path": "/status-304", "headers": [(b"accept-encoding", b"gzip")]}),
                 ("small", {"path": "/small", "headers": [(b"accept-encoding", b"gzip")]}),
-                ("q=0", {"path": "/mcp", "headers": [(b"accept-encoding", b"gzip;q=0, *;q=1")]}),
-                ("no-ae", {"path": "/mcp", "headers": []}),
+                ("q=0", {"path": "/v1/items", "headers": [(b"accept-encoding", b"gzip;q=0, *;q=1")]}),
+                ("no-ae", {"path": "/v1/items", "headers": []}),
             ):
                 _st, hdrs, _body = await _run_asgi_request(wrapped, **kwargs)
                 self.assertNotIn("content-encoding", hdrs, f"Case {case_name} should bypass gzip")

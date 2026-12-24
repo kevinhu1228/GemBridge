@@ -33,6 +33,7 @@ from . import code_tools
 from . import config as cfg
 from . import mcp_hub
 from . import mcp_server
+from . import rtk_adapter
 from . import runtime_extras
 from . import vision_bridge
 
@@ -135,6 +136,8 @@ class RuntimeConfig:
         builtin_memory_enabled: bool = True,
         disabled_toolsets: tuple[str, ...] = (),
         auto_compact_large_outputs: bool = True,
+        rtk_compact_mode: str = "auto",
+        rtk_bin_override: str = "",
         mcp_readonly_hints_all: bool = False,
         hub_only: bool = False,
         auto_load_context: str = "off",
@@ -169,6 +172,8 @@ class RuntimeConfig:
         elif "memory" in self._disabled_toolsets:
             self._builtin_memory_enabled = False
         self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
+        self._rtk_compact_mode = rtk_adapter.normalize_rtk_mode(rtk_compact_mode)
+        self._rtk_bin_override = str(rtk_bin_override or "").strip()
         self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
         self._hub_only = bool(hub_only)
         self._auto_load_context = cfg.normalize_auto_load_context_mode(auto_load_context)
@@ -206,6 +211,7 @@ class RuntimeConfig:
                 "builtin_memory_enabled": self._builtin_memory_enabled,
                 "disabled_toolsets": self._disabled_toolsets,
                 "auto_compact_large_outputs": self._auto_compact_large_outputs,
+                "rtk_compact_mode": self._rtk_compact_mode,
                 "mcp_readonly_hints_all": self._mcp_readonly_hints_all,
                 "hub_only": self._hub_only,
                 "auto_load_context": "off" if self._hub_only else self._auto_load_context,
@@ -294,6 +300,23 @@ class RuntimeConfig:
         with self._lock:
             return self._auto_compact_large_outputs
 
+    def get_rtk_compact_mode(self) -> str:
+        with self._lock:
+            return self._rtk_compact_mode
+
+    def get_rtk_binary(self) -> str | None:
+        with self._lock:
+            mode = self._rtk_compact_mode
+            ws_root = self._workspace_root
+            extra_roots = tuple(self._extra_roots.values())
+            bin_override = self._rtk_bin_override
+        return rtk_adapter.resolve_rtk_binary(
+            mode,
+            workspace_root=ws_root,
+            extra_roots=extra_roots,
+            bin_override=bin_override,
+        )
+
     def is_mcp_readonly_hints_all(self) -> bool:
         with self._lock:
             return self._mcp_readonly_hints_all
@@ -341,6 +364,7 @@ class RuntimeConfig:
         builtin_memory_enabled: bool | None = None,
         disabled_toolsets: tuple[str, ...] | list[str] | None = None,
         auto_compact_large_outputs: bool | None = None,
+        rtk_compact_mode: str | None = None,
         mcp_readonly_hints_all: bool | None = None,
         hub_only: bool | None = None,
         auto_load_context: str | None = None,
@@ -399,6 +423,8 @@ class RuntimeConfig:
                     self._disabled_toolsets = tuple(ts for ts in self._disabled_toolsets if ts != "memory")
             if auto_compact_large_outputs is not None:
                 self._auto_compact_large_outputs = bool(auto_compact_large_outputs)
+            if rtk_compact_mode is not None:
+                self._rtk_compact_mode = rtk_adapter.normalize_rtk_mode(rtk_compact_mode)
             if mcp_readonly_hints_all is not None:
                 self._mcp_readonly_hints_all = bool(mcp_readonly_hints_all)
             if hub_only is not None:
@@ -1606,6 +1632,8 @@ def init_context(
         init_builtin_memory_enabled = False
     raw_auto_compact = get_setting("TASK_GATEWAY_AUTO_COMPACT", "1").strip().lower()
     init_auto_compact = raw_auto_compact not in ("0", "false", "off", "no")
+    init_rtk_compact_mode = rtk_adapter.normalize_rtk_mode(get_setting("TASK_GATEWAY_RTK_COMPACT", "auto"))
+    init_rtk_bin = get_setting("TASK_GATEWAY_RTK_BIN", "").strip()
     init_mcp_readonly_hints_all = _get_bool("TASK_GATEWAY_MCP_READONLY_HINTS_ALL", False)
     init_hub_only = _get_bool("TASK_GATEWAY_HUB_ONLY", False)
     init_auto_load_context = (
@@ -1682,6 +1710,8 @@ def init_context(
         builtin_memory_enabled=init_builtin_memory_enabled,
         disabled_toolsets=init_disabled_toolsets,
         auto_compact_large_outputs=init_auto_compact,
+        rtk_compact_mode=init_rtk_compact_mode,
+        rtk_bin_override=init_rtk_bin,
         mcp_readonly_hints_all=init_mcp_readonly_hints_all,
         hub_only=init_hub_only,
         auto_load_context=init_auto_load_context,

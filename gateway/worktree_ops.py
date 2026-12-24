@@ -29,9 +29,26 @@ MAX_HANDOFF_FILES = 24
 MAX_DIFF_CAPTURE_CHARS = 120_000
 MAX_UNTRACKED_PREVIEW_BYTES = 64 * 1024
 MAX_VERIFY_OUTPUT_CHARS = 16_000
+MAX_DIRTY_SYNC_SINGLE_BYTES = 5 * 1024 * 1024
+MAX_DIRTY_SYNC_TOTAL_BYTES = 25 * 1024 * 1024
 
 _SAFE_TASK_ID_RE = re.compile(r"^tsk_[a-z0-9_]{4,32}$")
 _SAFE_HANDOFF_FILENAME_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]{1,120}$")
+_EPHEMERAL_DIRTY_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".worktrees",
+        "collab_worktrees",
+    }
+)
 _SKIP_SCAN_DIRS = frozenset(
     {
         ".git",
@@ -79,6 +96,23 @@ def _run_git(
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout_sec,
+        check=False,
+        creationflags=CREATE_NO_WINDOW,
+    )
+
+
+def _run_git_bytes(
+    args: list[str],
+    *,
+    cwd: Path,
+    timeout_sec: float = 20.0,
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        env=_git_env(),
+        capture_output=True,
         timeout=timeout_sec,
         check=False,
         creationflags=CREATE_NO_WINDOW,
@@ -486,14 +520,132 @@ def ensure_task_handoff_dir(home_dir: Path, task_id: str) -> Path:
     return target
 
 
+def _is_ephemeral_dirty_rel(rel_path: str) -> bool:
+    clean = str(rel_path or "").strip().replace("\\", "/").strip("/")
+    if not clean:
+        return True
+    parts = Path(clean).parts
+    if ".." in parts:
+        return True
+    low = clean.lower()
+    if low.endswith((".pyc", ".pyo", ".ds_store", "thumbs.db")):
+        return True
+    return any(seg.lower() in _EPHEMERAL_DIRTY_DIRS for seg in parts)
+
+
+def _has_symlink_component(root: Path, rel_path: str) -> bool:
+    cur = root
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def inspect_repo_dirty_state(repo_dir: Path) -> dict[str, Any]:
+    """Inspect uncommitted tracked & non-ignored untracked changes in `repo_dir` without mutating Git state."""
+    info = inspect_git_repo(repo_dir)
+    if info is None:
+        return {
+            "is_dirty": False,
+            "dirty_count": 0,
+            "dirty_files": [],
+            "tracked_dirty_files": [],
+            "untracked_files": [],
+            "deleted_files": [],
+            "has_staged": False,
+        }
+    repo_root = Path(info["repo_root"]).resolve()
+    st = _run_git(["status", "--porcelain=v1", "-z", "-uall"], cwd=repo_root, timeout_sec=8.0)
+    if st.returncode != 0 or not st.stdout:
+        return {
+            "is_dirty": False,
+            "dirty_count": 0,
+            "dirty_files": [],
+            "tracked_dirty_files": [],
+            "untracked_files": [],
+            "deleted_files": [],
+            "has_staged": False,
+        }
+
+    tracked_dirty: list[str] = []
+    untracked: list[str] = []
+    deleted: list[str] = []
+    dirty_all: list[str] = []
+    seen_all: set[str] = set()
+    seen_tracked: set[str] = set()
+    seen_untracked: set[str] = set()
+    seen_deleted: set[str] = set()
+    has_staged = False
+
+    tokens = st.stdout.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2]
+        rel_p = entry[3:].replace("\\", "/").strip("/")
+        orig_p = ""
+        if "R" in xy or "C" in xy:
+            if idx < len(tokens):
+                orig_p = tokens[idx].replace("\\", "/").strip("/")
+                idx += 1
+        if xy == "!!":
+            continue
+        if _is_ephemeral_dirty_rel(rel_p):
+            continue
+        if xy[0] not in (" ", "?", "!"):
+            has_staged = True
+        if xy == "??":
+            if rel_p not in seen_untracked:
+                seen_untracked.add(rel_p)
+                untracked.append(rel_p)
+        else:
+            if rel_p not in seen_tracked:
+                seen_tracked.add(rel_p)
+                tracked_dirty.append(rel_p)
+            if "D" in xy and rel_p not in seen_deleted:
+                seen_deleted.add(rel_p)
+                deleted.append(rel_p)
+            if orig_p and not _is_ephemeral_dirty_rel(orig_p) and "R" in xy and orig_p not in seen_deleted:
+                seen_deleted.add(orig_p)
+                deleted.append(orig_p)
+        if rel_p not in seen_all:
+            seen_all.add(rel_p)
+            dirty_all.append(rel_p)
+
+    return {
+        "is_dirty": len(dirty_all) > 0,
+        "dirty_count": len(dirty_all),
+        "dirty_files": dirty_all,
+        "tracked_dirty_files": tracked_dirty,
+        "untracked_files": untracked,
+        "deleted_files": deleted,
+        "has_staged": has_staged,
+    }
+
+
 def create_task_worktree(
     *,
     home_dir: Path,
     repo_dir: Path,
     task_id: str,
     base_ref: str = "",
+    sync_dirty: bool = True,
 ) -> dict[str, Any]:
-    """Create an isolated Git worktree (`gembridge/<task_id>`) under `<home_dir>/collab_worktrees/wt/`."""
+    """Create an isolated Git worktree (`gembridge/<task_id>`) under `<home_dir>/collab_worktrees/wt/`.
+
+    When `sync_dirty` is True and the main repository has uncommitted local files, mirrors those live
+    working-tree edits into an isolated baseline snapshot commit on `gembridge/<task_id>` so:
+    1. Background AI workers see the user's actual current files (not a stale HEAD),
+    2. Task diffs & AI Judge audits only show the AI worker's delta against that baseline, and
+    3. Merging back applies only the worker's verified delta safely without losing unrelated local WIP.
+    """
     tid = validate_task_id(task_id)
     info = inspect_git_repo(repo_dir)
     if info is None:
@@ -501,11 +653,13 @@ def create_task_worktree(
 
     repo_root = Path(info["repo_root"]).resolve()
     target_branch = info["branch"]
-    base_commit = info["head_sha"]
+    repo_head_commit = info["head_sha"]
+    base_commit = repo_head_commit
     if base_ref.strip():
         rev = _run_git(["rev-parse", "--verify", base_ref.strip() + "^{commit}"], cwd=repo_root, timeout_sec=5.0)
         if rev.returncode == 0 and rev.stdout.strip():
             base_commit = rev.stdout.strip()
+            repo_head_commit = base_commit
 
     c_root = managed_collab_root(home_dir)
     wt_parent = (c_root / "wt").resolve()
@@ -526,9 +680,13 @@ def create_task_worktree(
                 "worktree_branch": branch_name,
                 "target_branch": target_branch,
                 "base_commit": base_commit,
+                "repo_head_commit": repo_head_commit,
                 "head_commit": existing["head_sha"],
                 "handoff_dir": str(handoff_dir),
                 "reused": True,
+                "dirty_synced": False,
+                "base_dirty_files": [],
+                "skipped_dirty_files": [],
             }
         shutil.rmtree(wt_dir, ignore_errors=True)
 
@@ -541,6 +699,93 @@ def create_task_worktree(
         err_msg = (add_res.stderr or add_res.stdout or "git worktree add failed").strip()
         raise RuntimeError(f"Failed to create isolated Git worktree: {err_msg}")
 
+    dirty_info = inspect_repo_dirty_state(repo_root)
+    dirty_synced = False
+    synced_dirty_files: list[str] = []
+    skipped_dirty_files: list[str] = []
+
+    if sync_dirty and not base_ref.strip() and dirty_info["is_dirty"]:
+        bytes_copied = 0
+        for del_rel in dirty_info["deleted_files"]:
+            if _has_symlink_component(wt_dir, del_rel):
+                continue
+            try:
+                wt_del_p = _ensure_inside(wt_dir / del_rel, wt_dir)
+            except PermissionError:
+                continue
+            if wt_del_p.is_file() and not wt_del_p.is_symlink():
+                try:
+                    wt_del_p.unlink()
+                    if del_rel not in synced_dirty_files:
+                        synced_dirty_files.append(del_rel)
+                except OSError:
+                    pass
+
+        for rel_p in dirty_info["dirty_files"]:
+            if _has_symlink_component(repo_root, rel_p) or _has_symlink_component(wt_dir, rel_p):
+                skipped_dirty_files.append(rel_p)
+                continue
+            try:
+                src_p = _ensure_inside(repo_root / rel_p, repo_root)
+                dst_p = _ensure_inside(wt_dir / rel_p, wt_dir)
+            except PermissionError:
+                skipped_dirty_files.append(rel_p)
+                continue
+
+            if not src_p.exists():
+                if dst_p.is_file() and not dst_p.is_symlink():
+                    try:
+                        dst_p.unlink()
+                    except OSError:
+                        pass
+                if rel_p not in synced_dirty_files:
+                    synced_dirty_files.append(rel_p)
+                continue
+
+            if not src_p.is_file():
+                continue
+
+            try:
+                fsize = src_p.stat().st_size
+            except OSError:
+                skipped_dirty_files.append(rel_p)
+                continue
+
+            if fsize > MAX_DIRTY_SYNC_SINGLE_BYTES or (bytes_copied + fsize) > MAX_DIRTY_SYNC_TOTAL_BYTES:
+                skipped_dirty_files.append(rel_p)
+                continue
+
+            try:
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_p, dst_p)
+                bytes_copied += fsize
+                if rel_p not in synced_dirty_files:
+                    synced_dirty_files.append(rel_p)
+            except OSError:
+                skipped_dirty_files.append(rel_p)
+
+        st_wt = _run_git(["status", "--porcelain", "-uall"], cwd=wt_dir, timeout_sec=10.0)
+        if (st_wt.stdout or "").strip():
+            _run_git(["add", "-A"], cwd=wt_dir, timeout_sec=15.0)
+            c_base = _run_git(
+                [
+                    "-c",
+                    "user.name=GemBridge Baseline",
+                    "-c",
+                    "user.email=collab@gembridge.local",
+                    "commit",
+                    "-m",
+                    f"collab({tid}): baseline snapshot of local uncommitted workspace",
+                ],
+                cwd=wt_dir,
+                timeout_sec=15.0,
+            )
+            if c_base.returncode == 0:
+                rev_b = _run_git(["rev-parse", "HEAD"], cwd=wt_dir, timeout_sec=5.0)
+                if rev_b.returncode == 0 and rev_b.stdout.strip():
+                    base_commit = rev_b.stdout.strip()
+                    dirty_synced = True
+
     handoff_dir = ensure_task_handoff_dir(home_dir, tid)
     return {
         "repo_root": str(repo_root),
@@ -548,9 +793,13 @@ def create_task_worktree(
         "worktree_branch": branch_name,
         "target_branch": target_branch,
         "base_commit": base_commit,
+        "repo_head_commit": repo_head_commit,
         "head_commit": base_commit,
         "handoff_dir": str(handoff_dir),
         "reused": False,
+        "dirty_synced": dirty_synced,
+        "base_dirty_files": synced_dirty_files if dirty_synced else dirty_info["dirty_files"],
+        "skipped_dirty_files": skipped_dirty_files,
     }
 
 
@@ -971,6 +1220,110 @@ def run_worktree_verify_command(
         }
 
 
+def translate_git_merge_error(
+    raw_err: str,
+    conflict_files: list[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Translate raw Git merge stderr/stdout into a 1-sentence plain-language explanation + exact file list."""
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _push(p: str) -> None:
+        clean = str(p or "").strip().strip("'\"").replace("\\", "/").strip("/")
+        if clean and clean not in seen and not clean.startswith("error:"):
+            seen.add(clean)
+            files.append(clean)
+
+    for cf in conflict_files or []:
+        _push(cf)
+
+    txt = str(raw_err or "")
+    for m in re.finditer(r"CONFLICT\s*\([^)]+\):\s*Merge conflict in\s+(.+)", txt):
+        _push(m.group(1))
+    for m in re.finditer(r"CONFLICT\s*\([^)]+\):\s*(.+?)\s+deleted in\s+", txt):
+        _push(m.group(1))
+    for m in re.finditer(r"Entry\s+'([^']+)'\s+not uptodate", txt):
+        _push(m.group(1))
+
+    lines = txt.splitlines()
+    in_overwrite_block = False
+    for ln in lines:
+        low_ln = ln.strip().lower()
+        if "would be overwritten by merge" in low_ln:
+            in_overwrite_block = True
+            continue
+        if in_overwrite_block:
+            if not ln.strip() or low_ln.startswith(("please ", "aborting", "commit ", "error:")):
+                in_overwrite_block = False
+                continue
+            _push(ln.strip())
+
+    if files:
+        shown = ", ".join(files[:3])
+        if len(files) > 3:
+            shown += f" (+{len(files) - 3} more)"
+        msg = (
+            f"Merge paused safely because {shown} also changed in your main project while the AI was working; "
+            "your project files were left untouched and the isolated safe copy is still intact."
+        )
+    else:
+        msg = (
+            "Merge paused safely because overlapping edits were detected in your main project; "
+            "your project files were left untouched and the isolated safe copy is still intact."
+        )
+    return msg, files
+
+
+def _git_blob_bytes(wt_dir: Path, rev: str, rel_path: str) -> bytes | None:
+    res = _run_git_bytes(["show", f"{rev}:{rel_path}"], cwd=wt_dir, timeout_sec=10.0)
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
+def _norm_lf(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n")
+
+
+def _match_line_endings(content: bytes, reference: bytes | None) -> bytes:
+    if b"\x00" in content or reference is None or b"\x00" in reference:
+        return content
+    if b"\r\n" in reference and b"\r\n" not in content:
+        return content.replace(b"\n", b"\r\n")
+    if b"\r\n" not in reference and b"\n" in reference and b"\r\n" in content:
+        return content.replace(b"\r\n", b"\n")
+    return content
+
+
+def _three_way_merge_bytes(
+    *,
+    repo_root: Path,
+    live_bytes: bytes,
+    base_bytes: bytes,
+    worker_bytes: bytes,
+) -> tuple[bool, bytes]:
+    if b"\x00" in live_bytes or b"\x00" in base_bytes or b"\x00" in worker_bytes:
+        return False, b""
+    import tempfile as _tempfile
+
+    with _tempfile.TemporaryDirectory(prefix="gb_m3_") as td:
+        td_p = Path(td)
+        f_live = td_p / "live"
+        f_base = td_p / "base"
+        f_worker = td_p / "worker"
+        f_live.write_bytes(_norm_lf(live_bytes))
+        f_base.write_bytes(_norm_lf(base_bytes))
+        f_worker.write_bytes(_norm_lf(worker_bytes))
+        res = _run_git_bytes(
+            ["merge-file", "-p", str(f_live), str(f_base), str(f_worker)],
+            cwd=repo_root,
+            timeout_sec=10.0,
+        )
+        if res.returncode != 0:
+            return False, b""
+        return True, _match_line_endings(res.stdout, live_bytes)
+
+
 def merge_and_cleanup_worktree(
     *,
     home_dir: Path,
@@ -979,9 +1332,16 @@ def merge_and_cleanup_worktree(
     worktree_path: str,
     worktree_branch: str,
     task_title: str = "",
+    base_commit: str = "",
+    dirty_synced: bool = False,
     cleanup_after: bool = True,
 ) -> dict[str, Any]:
-    """Safely auto-commit uncommitted worktree edits, conflict-check merge into `repo_dir`, and prune worktree."""
+    """Safely auto-commit uncommitted worktree edits, conflict-check merge into `repo_dir`, and prune worktree.
+
+    Supports both clean repositories (standard Git merge commit) and dirty working trees (atomic 3-way
+    working-tree delta overlay that preserves all unrelated local uncommitted files and refuses to overwrite
+    conflicting post-dispatch user edits).
+    """
     tid = validate_task_id(task_id)
     c_root = managed_collab_root(home_dir)
     wt_root = (c_root / "wt").resolve()
@@ -1014,34 +1374,239 @@ def merge_and_cleanup_worktree(
             if c_res.returncode != 0 and "nothing to commit" not in (c_res.stdout + c_res.stderr).lower():
                 raise RuntimeError(f"Failed to finalize worktree commit: {(c_res.stderr or c_res.stdout).strip()}")
 
-    branch = (worktree_branch or f"gembridge/{tid}").strip()
-    merge_msg = f"Merge {branch}: {(task_title or tid).strip()[:72]}"
-    m_res = _run_git(
-        [
-            "-c",
-            "user.name=GemBridge Collab",
-            "-c",
-            "user.email=collab@gembridge.local",
-            "merge",
-            "--no-edit",
-            "-m",
-            merge_msg,
-            branch,
-        ],
-        cwd=repo_root,
-        timeout_sec=25.0,
+    wt_head_res = _run_git(["rev-parse", "HEAD"], cwd=wt_dir, timeout_sec=5.0) if wt_dir.is_dir() else None
+    wt_head_sha = wt_head_res.stdout.strip() if (wt_head_res and wt_head_res.returncode == 0) else ""
+    eff_base = (base_commit or "").strip()
+    if eff_base and wt_dir.is_dir():
+        chk_b = _run_git(["rev-parse", "--verify", eff_base + "^{commit}"], cwd=wt_dir, timeout_sec=5.0)
+        if chk_b.returncode != 0:
+            eff_base = ""
+    if not eff_base:
+        repo_h = _run_git(["rev-parse", "HEAD"], cwd=repo_root, timeout_sec=5.0)
+        eff_base = repo_h.stdout.strip() if repo_h.returncode == 0 else ""
+
+    # Compute exact worker file delta (eff_base -> wt_head_sha)
+    worker_ops: list[tuple[str, str]] = []
+    if wt_dir.is_dir() and eff_base and wt_head_sha:
+        ns_res = _run_git(
+            ["diff", "--no-renames", "--name-status", "-z", eff_base, wt_head_sha],
+            cwd=wt_dir,
+            timeout_sec=15.0,
+        )
+        if ns_res.returncode == 0 and ns_res.stdout:
+            toks = ns_res.stdout.split("\0")
+            i = 0
+            while i + 1 < len(toks):
+                st_code = toks[i].strip()[:1].upper() or "M"
+                rel_p = toks[i + 1].replace("\\", "/").strip("/")
+                i += 2
+                if rel_p and not _is_ephemeral_dirty_rel(rel_p):
+                    worker_ops.append((st_code, rel_p))
+
+    worker_paths_set = {p for _, p in worker_ops}
+    repo_dirty = inspect_repo_dirty_state(repo_root)
+    can_use_clean_git_merge = (
+        not dirty_synced
+        and (
+            not repo_dirty["is_dirty"]
+            or (
+                not repo_dirty["has_staged"]
+                and worker_paths_set.isdisjoint(set(repo_dirty["dirty_files"]))
+            )
+        )
     )
-    if m_res.returncode != 0:
-        _run_git(["merge", "--abort"], cwd=repo_root, timeout_sec=10.0)
-        err_txt = (m_res.stderr or m_res.stdout or "Merge conflict detected").strip()
+
+    branch = (worktree_branch or f"gembridge/{tid}").strip()
+    if can_use_clean_git_merge:
+        merge_msg = f"Merge {branch}: {(task_title or tid).strip()[:72]}"
+        m_res = _run_git(
+            [
+                "-c",
+                "user.name=GemBridge Collab",
+                "-c",
+                "user.email=collab@gembridge.local",
+                "merge",
+                "--no-edit",
+                "-m",
+                merge_msg,
+                branch,
+            ],
+            cwd=repo_root,
+            timeout_sec=25.0,
+        )
+        if m_res.returncode != 0:
+            _run_git(["merge", "--abort"], cwd=repo_root, timeout_sec=10.0)
+            err_txt = (m_res.stderr or m_res.stdout or "Merge conflict detected").strip()
+            plain_msg, conflict_files = translate_git_merge_error(err_txt)
+            return {
+                "ok": False,
+                "conflict": True,
+                "conflict_files": conflict_files,
+                "error": plain_msg,
+                "raw_error": err_txt,
+            }
+
+        head_after = _run_git(["rev-parse", "HEAD"], cwd=repo_root, timeout_sec=5.0)
+        merged_sha = head_after.stdout.strip() if head_after.returncode == 0 else ""
+        _REPO_LIST_CACHE.clear()
+
+        if cleanup_after:
+            cleanup_task_worktree(
+                home_dir=home_dir,
+                repo_dir=repo_root,
+                task_id=tid,
+                worktree_path=str(wt_dir),
+                worktree_branch=branch,
+            )
+
+        return {
+            "ok": True,
+            "merged_commit": merged_sha,
+            "short_merged_commit": merged_sha[:7],
+            "merge_mode": "git_commit",
+            "applied_files": [p for _, p in worker_ops],
+            "cleaned_up": cleanup_after,
+        }
+
+    # Dirty-tree safe 3-way working-tree delta overlay (all-or-nothing pre-flight check first!)
+    planned_writes: list[tuple[Path, bytes, int | None, str]] = []
+    planned_deletes: list[tuple[Path, str]] = []
+    conflict_files: list[str] = []
+    backup_records: list[dict[str, Any]] = []
+
+    for st_code, rel_p in worker_ops:
+        if _has_symlink_component(repo_root, rel_p) or _has_symlink_component(wt_dir, rel_p):
+            conflict_files.append(rel_p)
+            continue
+        try:
+            target_p = _ensure_inside(repo_root / rel_p, repo_root)
+            wt_file_p = _ensure_inside(wt_dir / rel_p, wt_dir)
+        except PermissionError:
+            conflict_files.append(rel_p)
+            continue
+
+        base_b = _git_blob_bytes(wt_dir, eff_base, rel_p)
+        worker_b = wt_file_p.read_bytes() if wt_file_p.is_file() else _git_blob_bytes(wt_dir, wt_head_sha, rel_p)
+        live_b = target_p.read_bytes() if (target_p.exists() and target_p.is_file()) else None
+        wt_mode: int | None = None
+        if wt_file_p.is_file():
+            try:
+                wt_mode = wt_file_p.stat().st_mode & 0o777
+            except OSError:
+                wt_mode = None
+
+        if st_code == "D" or worker_b is None:
+            if live_b is None:
+                continue
+            is_bin = b"\x00" in live_b or (base_b is not None and b"\x00" in base_b)
+            if base_b is not None and (live_b == base_b or (not is_bin and _norm_lf(live_b) == _norm_lf(base_b))):
+                planned_deletes.append((target_p, rel_p))
+                backup_records.append({"path": rel_p, "existed": True, "sha256": hashlib.sha256(live_b).hexdigest()})
+            else:
+                conflict_files.append(rel_p)
+            continue
+
+        if base_b is None:
+            # Worker added a new file
+            if live_b is None:
+                planned_writes.append((target_p, worker_b, wt_mode, rel_p))
+                backup_records.append({"path": rel_p, "existed": False})
+            else:
+                is_bin = b"\x00" in live_b or b"\x00" in worker_b
+                if live_b == worker_b or (not is_bin and _norm_lf(live_b) == _norm_lf(worker_b)):
+                    continue
+                ok_3w, merged_b = _three_way_merge_bytes(
+                    repo_root=repo_root,
+                    live_bytes=live_b,
+                    base_bytes=b"",
+                    worker_bytes=worker_b,
+                )
+                if ok_3w:
+                    planned_writes.append((target_p, merged_b, wt_mode, rel_p))
+                    backup_records.append({"path": rel_p, "existed": True, "sha256": hashlib.sha256(live_b).hexdigest()})
+                else:
+                    conflict_files.append(rel_p)
+            continue
+
+        # Worker modified an existing baseline file
+        if live_b is None:
+            conflict_files.append(rel_p)
+            continue
+
+        is_bin = b"\x00" in live_b or b"\x00" in base_b or b"\x00" in worker_b
+        if live_b == base_b or (not is_bin and _norm_lf(live_b) == _norm_lf(base_b)):
+            final_b = _match_line_endings(worker_b, live_b)
+            planned_writes.append((target_p, final_b, wt_mode, rel_p))
+            backup_records.append({"path": rel_p, "existed": True, "sha256": hashlib.sha256(live_b).hexdigest()})
+        elif live_b == worker_b or (not is_bin and _norm_lf(live_b) == _norm_lf(worker_b)):
+            continue
+        else:
+            ok_3w, merged_b = _three_way_merge_bytes(
+                repo_root=repo_root,
+                live_bytes=live_b,
+                base_bytes=base_b,
+                worker_bytes=worker_b,
+            )
+            if ok_3w:
+                planned_writes.append((target_p, merged_b, wt_mode, rel_p))
+                backup_records.append({"path": rel_p, "existed": True, "sha256": hashlib.sha256(live_b).hexdigest()})
+            else:
+                conflict_files.append(rel_p)
+
+    if conflict_files:
+        plain_msg, norm_conflicts = translate_git_merge_error("", conflict_files=conflict_files)
         return {
             "ok": False,
             "conflict": True,
-            "error": f"Merge aborted safely to protect main workspace: {err_txt}",
+            "conflict_files": norm_conflicts,
+            "error": plain_msg,
         }
 
-    head_after = _run_git(["rev-parse", "HEAD"], cwd=repo_root, timeout_sec=5.0)
-    merged_sha = head_after.stdout.strip() if head_after.returncode == 0 else ""
+    # Persist lightweight pre-merge manifest in handoff_dir, then apply atomically
+    try:
+        import json as _json
+
+        save_handoff_file(
+            home_dir=home_dir,
+            task_id=tid,
+            filename="pre-merge-manifest.json",
+            content_bytes=_json.dumps(
+                {"merged_at": time.time(), "mode": "working_tree", "files": backup_records},
+                ensure_ascii=False,
+                indent=2,
+            ).encode("utf-8"),
+        )
+    except Exception:
+        pass
+
+    applied_files: list[str] = []
+    for del_target, rel_p in planned_deletes:
+        if del_target.is_file() and not del_target.is_symlink():
+            del_target.unlink()
+            applied_files.append(rel_p)
+
+    for write_target, data_b, mode_bits, rel_p in planned_writes:
+        write_target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_target = write_target.parent / f".gb_merge_{tid}_{os.getpid()}.tmp"
+        try:
+            tmp_target.write_bytes(data_b)
+            if mode_bits is not None and not IS_WIN:
+                try:
+                    os.chmod(tmp_target, mode_bits)
+                except OSError:
+                    pass
+            os.replace(tmp_target, write_target)
+            applied_files.append(rel_p)
+        finally:
+            if tmp_target.exists():
+                try:
+                    tmp_target.unlink()
+                except OSError:
+                    pass
+
+    head_cur = _run_git(["rev-parse", "HEAD"], cwd=repo_root, timeout_sec=5.0)
+    cur_sha = head_cur.stdout.strip() if head_cur.returncode == 0 else ""
+    _REPO_LIST_CACHE.clear()
 
     if cleanup_after:
         cleanup_task_worktree(
@@ -1054,8 +1619,10 @@ def merge_and_cleanup_worktree(
 
     return {
         "ok": True,
-        "merged_commit": merged_sha,
-        "short_merged_commit": merged_sha[:7],
+        "merged_commit": cur_sha,
+        "short_merged_commit": cur_sha[:7],
+        "merge_mode": "working_tree",
+        "applied_files": applied_files,
         "cleaned_up": cleanup_after,
     }
 

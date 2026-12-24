@@ -36,7 +36,7 @@ except ImportError:
     try:
         from gateway import __version__ as _PKG_VERSION
     except ImportError:
-        _PKG_VERSION = "0.13.0"
+        _PKG_VERSION = "0.13.1"
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -884,10 +884,72 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
                 )
             )
 
+    # 8b. Multi-AI Collaboration & Independent AI Judge readiness
+    if hub_only:
+        checks.append(
+            _mk_check(
+                "collab.readiness",
+                "pass",
+                "Skipped in hub-only mode (no local git worktree runners)",
+                meta={"hub_only": True},
+            )
+        )
+    else:
+        try:
+            try:
+                from . import collab_runner as _cr_mod
+            except ImportError:
+                import collab_runner as _cr_mod  # type: ignore[no-redef]
+            discovered_runners = _cr_mod.discover_headless_runners(home)
+        except Exception:
+            discovered_runners = []
+        installed_runners = [r for r in discovered_runners if r.get("installed")]
+        installed_ids = [str(r.get("engine") or "") for r in installed_runners if r.get("engine")]
+        distinct_ids = [eid for eid in installed_ids if not eid.endswith("-auto")]
+        cross_review_ok = len(distinct_ids) >= 2
+        collab_meta = {
+            "installed_engines": installed_ids,
+            "distinct_engine_count": len(distinct_ids),
+            "cross_review_capable": cross_review_ok,
+            "mode": "cross_model" if cross_review_ok else ("clean_room_single_cli" if distinct_ids else "chat_direct_only"),
+        }
+        if cross_review_ok:
+            shown_engs = cfg.redact_secrets(", ".join(distinct_ids[:5]), extra_tokens)
+            checks.append(
+                _mk_check(
+                    "collab.readiness",
+                    "pass",
+                    f"Multi-AI Collab ready: {len(distinct_ids)} engines ({shown_engs}); cross-model blind review available",
+                    meta=collab_meta,
+                )
+            )
+        elif len(distinct_ids) == 1:
+            only_eng = cfg.redact_secrets(distinct_ids[0], extra_tokens)
+            checks.append(
+                _mk_check(
+                    "collab.readiness",
+                    "pass",
+                    f"Single local AI engine ({only_eng}): safe-copy runner + clean-room read-only review ready",
+                    hint="Install a second CLI (codex, claude, gemini, or agy) to unlock heterogeneous cross-model blind review.",
+                    meta=collab_meta,
+                )
+            )
+        else:
+            checks.append(
+                _mk_check(
+                    "collab.readiness",
+                    "pass",
+                    "Chat-Direct safe-copy mode ready (0 local headless AI CLIs detected)",
+                    hint="Install codex, claude, gemini, or agy anytime to enable local background auto-runner & one-click AI Judge.",
+                    meta=collab_meta,
+                )
+            )
+
     # 9. State files readability & integrity
     state_dir = home / "state"
     oauth_st, oauth_msg = _check_sqlite_db(state_dir / "oauth.db")
     jobs_st, jobs_msg = _check_sqlite_db(state_dir / "task_jobs.db")
+    collab_st, collab_msg = _check_sqlite_db(state_dir / "collab.db")
     hub_path = home / "mcp_hub.json"
     hub_st, hub_msg = "absent", "not yet created"
     hub_enabled_cnt = 0
@@ -948,6 +1010,7 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
     state_meta = {
         "oauth_db": {"status": oauth_st, "detail": oauth_msg},
         "task_jobs_db": {"status": jobs_st, "detail": jobs_msg},
+        "collab_db": {"status": collab_st, "detail": collab_msg},
         "mcp_hub_json": {"status": hub_st, "detail": hub_msg},
     }
     state_fails = [k for k, v in state_meta.items() if v["status"] == "fail"]
@@ -966,7 +1029,7 @@ def collect_doctor_report(home_dir: Path | None = None, *, live: bool = False) -
             _mk_check(
                 "state.integrity",
                 "pass",
-                f"oauth.db={oauth_st}, task_jobs.db={jobs_st}, mcp_hub.json={hub_st}",
+                f"oauth.db={oauth_st}, task_jobs.db={jobs_st}, collab.db={collab_st}, mcp_hub.json={hub_st}",
                 meta=state_meta,
             )
         )

@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from . import config as cfg
+from . import collab_dag
 from . import collab_runner as collab_runner_mod
 from . import local_ui
 from . import mcp_server
@@ -2191,6 +2192,28 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 
+    def _resolve_active_repo_dirty(prefs: dict[str, Any], repos: list[dict[str, Any]]) -> dict[str, Any]:
+        def_repo_pref = str(prefs.get("default_repo") or "").strip()
+        active_repo_root = ""
+        if def_repo_pref and def_repo_pref != "_demo":
+            for rp_item in repos:
+                r_root_s = str(rp_item.get("repo_root") or "")
+                r_path_s = str(rp_item.get("repo_path") or "")
+                if r_root_s.lower() == def_repo_pref.lower() or r_path_s.lower() == def_repo_pref.lower():
+                    active_repo_root = r_root_s
+                    break
+        if not active_repo_root and def_repo_pref != "_demo" and repos:
+            active_repo_root = str(repos[0].get("repo_root") or "")
+        if active_repo_root:
+            d_st = worktree_ops.inspect_repo_dirty_state(Path(active_repo_root))
+            return {
+                "repo_root": active_repo_root,
+                "is_dirty": bool(d_st["is_dirty"]),
+                "dirty_count": int(d_st["dirty_count"]),
+                "dirty_files": list(d_st["dirty_files"][:20]),
+            }
+        return {"repo_root": "", "is_dirty": False, "dirty_count": 0, "dirty_files": []}
+
     async def handle_local_collab_dag_list(request: Request) -> Response:
         blocked, _peer_str = _guard_local_control_with_peer(ctx, request, require_csrf=False, allow_bearer=False, allow_csrf=False)
         if blocked is not None:
@@ -2218,15 +2241,18 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                     home_dir=ctx.home_dir,
                     recent_repos=prefs.get("recent_repos"),
                 )
+                active_repo_dirty = _resolve_active_repo_dirty(prefs, repos)
                 agents = worktree_ops.detect_local_coding_agents(bind_port=ctx.bind_port)
                 runners = collab_runner_mod.discover_headless_runners(ctx.home_dir)
                 cur_disabled = tuple(snap.get("disabled_toolsets") or ())
                 return {
                     **dag_res,
                     "repos": repos,
+                    "active_repo_dirty": active_repo_dirty,
                     "agents": agents,
                     "runners": runners,
                     "judging_tasks": collab_runner.list_judging_ids(),
+                    "judging_map": collab_runner.list_judging_map(),
                     "collab_toolset_enabled": "collab" not in cur_disabled,
                 }
 
@@ -2311,6 +2337,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                     home_dir=ctx.home_dir,
                     recent_repos=prefs.get("recent_repos"),
                 )
+                active_repo_dirty = await asyncio.to_thread(_resolve_active_repo_dirty, prefs, repos)
                 audit_event(ctx, peer_str, "POST", "/_local/api/collab/dag/batch", 200, {"mode": "save_prefs"})
                 notify_ui_changed(ctx, "collab")
                 return JSONResponse(
@@ -2318,6 +2345,7 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
                         "ok": True,
                         "prefs": prefs,
                         "repos": repos,
+                        "active_repo_dirty": active_repo_dirty,
                         "collab_toolset_enabled": collab_toolset_enabled,
                     },
                     status_code=200,
@@ -2628,6 +2656,18 @@ def build_ui_bridge(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=404, headers=_LOCAL_NO_STORE)
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=403, headers=_LOCAL_NO_STORE)
+        except collab_dag.CollabMergeConflictError as exc:
+            notify_ui_changed(ctx, "collab")
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error_code": "merge_conflict",
+                    "conflict_files": exc.conflict_files,
+                    "error": ctx.redact(str(exc)),
+                },
+                status_code=409,
+                headers=_LOCAL_NO_STORE,
+            )
         except (ValueError, RuntimeError) as exc:
             return JSONResponse({"ok": False, "error": ctx.redact(str(exc))}, status_code=400, headers=_LOCAL_NO_STORE)
 

@@ -627,7 +627,14 @@ class TestNonAsciiValidators(unittest.TestCase):
                 self.assertEqual(memory_store.normalize_scope(f"project:{good}"), f"project:{good}")
                 self.assertIsNotNone(memory_store._SAFE_PROJECT_RE.match(good))
 
+        # Spaces in real-world folder names (e.g. "deepseek 破甲", "Obsidian Vault") auto-normalize to "_"
+        self.assertEqual(memory_store.normalize_scope("project:foo bar"), "project:foo_bar")
+        self.assertEqual(memory_store.normalize_scope("project:deepseek 破甲"), "project:deepseek_破甲")
+        self.assertEqual(memory_store.normalize_scope("@drive_d/deepseek 破甲/notes"), "project:deepseek_破甲")
+
         for bad in self.INVALID_INPUTS:
+            if bad == "foo bar":
+                continue
             with self.subTest(bad=bad):
                 self.assertIsNone(memory_store._SAFE_PROJECT_RE.match(bad))
                 with self.assertRaises(ValueError):

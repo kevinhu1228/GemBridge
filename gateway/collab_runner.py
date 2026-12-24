@@ -1113,7 +1113,10 @@ class _RunnerRunState:
     requested_agent: str
     fallback_used: bool
     pid: int = 0
-    status: str = "starting"  # starting | running | verifying | succeeded | failed | stopped
+    status: str = "starting"  # starting | running | verifying | reviewing | succeeded | failed | stopped
+    phase: str = "worktree_prep"  # worktree_prep | worker_running | verifying | self_healing | judging | completed | failed | stopped
+    phase_started_at: float = field(default_factory=time.time)
+    phase_detail: str = ""
     exit_code: int | None = None
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -1144,6 +1147,7 @@ class CollabAutoRunner:
         self._lock = threading.Lock()
         self._runs: dict[str, _RunnerRunState] = {}
         self._judging_ids: set[str] = set()
+        self._judging_meta: dict[str, dict[str, Any]] = {}
 
     def _redact(self, text: str) -> str:
         if callable(self._redact_fn) and text:
@@ -1157,13 +1161,66 @@ class CollabAutoRunner:
             except Exception:
                 pass
 
+    def _set_phase(
+        self,
+        st: _RunnerRunState,
+        phase: str,
+        detail: str = "",
+        *,
+        status: str | None = None,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            st.phase = phase
+            st.phase_started_at = now
+            st.phase_detail = self._redact(detail)[:160] if detail else ""
+            if status is not None:
+                st.status = status
+        self._notify()
+
     def get_run_snapshot(self, task_id: str, *, include_output: bool = True) -> dict[str, Any] | None:
+        now_t = time.time()
         with self._lock:
             st = self._runs.get(task_id)
-            if st is None:
+            jm = dict(self._judging_meta[task_id]) if task_id in self._judging_meta else None
+            if st is None and jm is None:
                 return None
-            end_t = st.finished_at if st.finished_at is not None else time.time()
+            if st is None and jm is not None:
+                p_start = float(jm.get("phase_started_at") or now_t)
+                rev_id = str(jm.get("reviewer") or "ai-judge")
+                rev_lbl = str(jm.get("reviewer_label") or "Independent AI Judge")
+                return {
+                    "task_id": task_id,
+                    "engine": rev_id,
+                    "engine_label": rev_lbl,
+                    "requested_agent": rev_id,
+                    "fallback_used": False,
+                    "pid": 0,
+                    "status": "reviewing",
+                    "phase": "judging",
+                    "phase_started_at": round(p_start, 3),
+                    "phase_elapsed_sec": round(max(0.0, now_t - p_start), 1),
+                    "phase_detail": str(jm.get("phase_detail") or rev_lbl),
+                    "started_at": round(p_start, 3),
+                    "exit_code": None,
+                    "elapsed_sec": round(max(0.0, now_t - p_start), 1),
+                    "error": "",
+                    "output": "",
+                }
+            assert st is not None
             out_txt = "".join(st.output_chunks) if include_output else ""
+            if jm is not None and st.status not in ("starting", "running", "verifying"):
+                eff_status = "reviewing"
+                eff_phase = "judging"
+                eff_p_start = float(jm.get("phase_started_at") or st.phase_started_at)
+                eff_p_detail = str(jm.get("phase_detail") or st.phase_detail)
+                end_t = now_t
+            else:
+                eff_status = st.status
+                eff_phase = st.phase
+                eff_p_start = st.phase_started_at
+                eff_p_detail = st.phase_detail
+                end_t = st.finished_at if st.finished_at is not None else now_t
             return {
                 "task_id": st.task_id,
                 "engine": st.engine,
@@ -1171,7 +1228,12 @@ class CollabAutoRunner:
                 "requested_agent": st.requested_agent,
                 "fallback_used": st.fallback_used,
                 "pid": st.pid,
-                "status": st.status,
+                "status": eff_status,
+                "phase": eff_phase,
+                "phase_started_at": round(eff_p_start, 3),
+                "phase_elapsed_sec": round(max(0.0, end_t - eff_p_start), 1),
+                "phase_detail": eff_p_detail,
+                "started_at": round(st.started_at, 3),
                 "exit_code": st.exit_code,
                 "elapsed_sec": round(max(0.0, end_t - st.started_at), 1),
                 "error": st.error,
@@ -1180,7 +1242,7 @@ class CollabAutoRunner:
 
     def list_active_map(self) -> dict[str, dict[str, Any]]:
         with self._lock:
-            tids = list(self._runs.keys())
+            tids = sorted(set(self._runs.keys()) | set(self._judging_meta.keys()))
         out: dict[str, dict[str, Any]] = {}
         for tid in tids:
             snap = self.get_run_snapshot(tid, include_output=False)
@@ -1191,6 +1253,18 @@ class CollabAutoRunner:
     def list_judging_ids(self) -> list[str]:
         with self._lock:
             return sorted(self._judging_ids)
+
+    def list_judging_map(self) -> dict[str, dict[str, Any]]:
+        now_t = time.time()
+        with self._lock:
+            out: dict[str, dict[str, Any]] = {}
+            for tid, jm in self._judging_meta.items():
+                p_start = float(jm.get("phase_started_at") or now_t)
+                out[tid] = {
+                    **jm,
+                    "phase_elapsed_sec": round(max(0.0, now_t - p_start), 1),
+                }
+            return out
 
     def schedule_ai_review_async(
         self,
@@ -1203,10 +1277,20 @@ class CollabAutoRunner:
     ) -> bool:
         """Spawn a non-blocking background AI Judge review for externally submitted or inline-patched tasks."""
         tid = worktree_ops.validate_task_id(task_id)
+        now_j = time.time()
         with self._lock:
             if tid in self._judging_ids:
                 return False
             self._judging_ids.add(tid)
+            self._judging_meta[tid] = {
+                "task_id": tid,
+                "phase": "judging",
+                "phase_started_at": now_j,
+                "reviewer": preferred_reviewer or "auto",
+                "reviewer_label": "Independent AI Judge",
+                "cross_checked": True,
+                "phase_detail": "Independent AI cross-review",
+            }
         self._notify()
 
         def _bg_judge() -> None:
@@ -1223,6 +1307,7 @@ class CollabAutoRunner:
             finally:
                 with self._lock:
                     self._judging_ids.discard(tid)
+                    self._judging_meta.pop(tid, None)
                 self._notify()
 
         threading.Thread(target=_bg_judge, name=f"gb-aijudge-{tid}", daemon=True).start()
@@ -1297,29 +1382,41 @@ class CollabAutoRunner:
             eng_label = custom_spec["label"] if custom_spec is not None else _ENGINE_LABELS.get(engine, engine)
             fallback_used = engine != req_agent and req_agent not in ("any", "")
 
-        claim_res = dag_mgr.claim_task(
-            home_dir=home_dir,
-            task_id=tid,
-            worker_agent=engine,
-        )
-        task_live = claim_res["task"]
-        wt_dir = Path(str(task_live["worktree_path"])).resolve()
-        ho_dir = worktree_ops.ensure_task_handoff_dir(home_dir, tid)
-
         run_state = _RunnerRunState(
             task_id=tid,
-            batch_id=str(task_live["batch_id"]),
+            batch_id=str(detail.get("batch_id") or ""),
             engine=engine,
             engine_label=eng_label,
             requested_agent=req_agent,
             fallback_used=fallback_used,
+            status="starting",
+            phase="worktree_prep",
+            phase_detail="Preparing isolated Git worktree",
         )
         with self._lock:
             if len(self._runs) >= 64:
-                finished_keys = [k for k, v in self._runs.items() if v.status not in ("starting", "running")]
+                finished_keys = [k for k, v in self._runs.items() if v.status not in ("starting", "running", "verifying", "reviewing")]
                 for fk in finished_keys[:32]:
                     self._runs.pop(fk, None)
             self._runs[tid] = run_state
+        self._notify()
+
+        try:
+            claim_res = dag_mgr.claim_task(
+                home_dir=home_dir,
+                task_id=tid,
+                worker_agent=engine,
+            )
+        except Exception:
+            with self._lock:
+                self._runs.pop(tid, None)
+            self._notify()
+            raise
+        task_live = claim_res["task"]
+        with self._lock:
+            run_state.batch_id = str(task_live["batch_id"])
+        wt_dir = Path(str(task_live["worktree_path"])).resolve()
+        ho_dir = worktree_ops.ensure_task_handoff_dir(home_dir, tid)
 
         clamped_to = max(10.0, min(3600.0, float(timeout_sec)))
         if custom_spec is not None and self._command_override is None:
@@ -1439,8 +1536,7 @@ class CollabAutoRunner:
             proc = subprocess.Popen(argv, **popen_kwargs)
             with self._lock:
                 run_state.pid = int(proc.pid)
-                run_state.status = "running"
-            self._notify()
+            self._set_phase(run_state, "worker_running", run_state.engine_label, status="running")
 
             def _stdout_reader() -> None:
                 assert proc is not None and proc.stdout is not None
@@ -1503,7 +1599,7 @@ class CollabAutoRunner:
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "gembridge-collab-runner", "version": "0.13.0"},
+                    "clientInfo": {"name": "gembridge-collab-runner", "version": "0.13.1"},
                 },
             )
             if proc.stdin is not None:
@@ -1557,6 +1653,7 @@ class CollabAutoRunner:
                     + ("\n".join(patch_res["errors"]) if patch_res["errors"] else "No <<<FILE: ...>>> or <<<WRITE: ...>>> blocks were detected.")
                 )
             elif v_cmd and not run_state.stop_requested:
+                self._set_phase(run_state, "verifying", v_cmd, status="verifying")
                 vres = worktree_ops.run_worktree_verify_command(
                     home_dir=home_dir,
                     worktree_path=str(wt_dir),
@@ -1568,6 +1665,7 @@ class CollabAutoRunner:
                     heal_reason = f"Verification command `{v_cmd}` failed with exit code {vres['exit_code']}:\n{vres['output'][:3000]}"
 
             if heal_reason and not run_state.stop_requested and (deadline - time.monotonic()) > 20.0:
+                self._set_phase(run_state, "self_healing", f"1-turn auto-repair ({acc_used})", status="running")
                 self._append_output(
                     run_state,
                     f"[Self-Heal] Requesting 1 automatic repair pass in existing session ({acc_used})...\n",
@@ -1676,8 +1774,7 @@ class CollabAutoRunner:
             proc = subprocess.Popen(argv, **popen_kwargs)
             with self._lock:
                 run_state.pid = int(proc.pid)
-                run_state.status = "running"
-            self._notify()
+            self._set_phase(run_state, "worker_running", run_state.engine_label, status="running")
 
             if proc.stdin is not None:
                 try:
@@ -1800,6 +1897,7 @@ class CollabAutoRunner:
         try:
             cur_detail = dag_mgr.get_task_detail(run_state.task_id, home_dir=home_dir)["task"]
             if cur_detail.get("verify_cmd") and not run_state.stop_requested:
+                self._set_phase(run_state, "verifying", str(cur_detail.get("verify_cmd") or ""), status="verifying")
                 try:
                     dag_mgr.run_task_verification(home_dir=home_dir, task_id=run_state.task_id)
                 except Exception:
@@ -1837,8 +1935,7 @@ class CollabAutoRunner:
                 )
                 if should_judge:
                     try:
-                        with self._lock:
-                            run_state.status = "reviewing"
+                        self._set_phase(run_state, "judging", "Independent AI cross-review", status="reviewing")
                         self._append_output(run_state, "\n[AI Judge] Running independent cross-review on code changes...\n")
                         self._notify()
                         rev_res = self.run_ai_review(
@@ -1866,15 +1963,20 @@ class CollabAutoRunner:
         finished_ts = time.time()
         with self._lock:
             run_state.finished_at = finished_ts
+            run_state.phase_detail = ""
             if run_state.stop_requested:
                 run_state.status = "stopped"
+                run_state.phase = "stopped"
             elif timed_out:
                 run_state.status = "failed"
+                run_state.phase = "failed"
                 run_state.error = f"Timed out after {timeout_sec:.0f}s"
             elif rc == 0:
                 run_state.status = "succeeded"
+                run_state.phase = "completed"
             else:
                 run_state.status = "failed"
+                run_state.phase = "failed"
                 if not run_state.error:
                     run_state.error = f"Worker exited with code {rc}"
 
@@ -1908,6 +2010,7 @@ class CollabAutoRunner:
                 "verdict": parsed.get("verdict", "safe"),
                 "reviewer": parsed.get("reviewer", "mock-judge"),
                 "reviewer_label": parsed.get("reviewer_label", "Independent AI Judge"),
+                "coder_engine": coder_engine,
                 "cross_checked": bool(parsed.get("cross_checked", True)),
                 "headline": parsed.get("headline", ""),
                 "what_changed": parsed.get("what_changed", []),
@@ -1925,158 +2028,184 @@ class CollabAutoRunner:
             worker_account=coder_account,
         )
         judge_label = custom_spec["label"] if custom_spec is not None else _ENGINE_LABELS.get(judge_eng, judge_eng)
-        prompt_text = build_cross_review_prompt(detail, diff_text=diff_text, lang=lang)
-        env = _build_runner_env()
-
-        if custom_spec is not None:
-            argv = mcp_discovery.resolve_launch_argv(custom_spec["command"], list(custom_spec.get("args") or []), env=env)
-            popen_kw: dict[str, Any] = {
-                "cwd": custom_spec.get("cwd") or str(home_dir),
-                "env": env,
-                "stdin": subprocess.PIPE,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "bufsize": 1,
+        owns_judging_slot = False
+        now_jr = time.time()
+        with self._lock:
+            if tid not in self._judging_ids:
+                self._judging_ids.add(tid)
+                owns_judging_slot = True
+            existing_jm = self._judging_meta.get(tid) or {}
+            self._judging_meta[tid] = {
+                "task_id": tid,
+                "phase": "judging",
+                "phase_started_at": float(existing_jm.get("phase_started_at") or now_jr),
+                "reviewer": judge_eng,
+                "reviewer_label": judge_label,
+                "cross_checked": cross_ok,
+                "phase_detail": judge_label,
             }
-            if IS_WIN:
-                popen_kw["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-            else:
-                popen_kw["start_new_session"] = True
-            proc = subprocess.Popen(argv, **popen_kw)
-            rpc_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
-
-            def _read_out() -> None:
-                assert proc.stdout is not None
-                try:
-                    for ln in proc.stdout:
-                        s = ln.strip()
-                        if s.startswith("{"):
-                            try:
-                                rpc_q.put(json.loads(s))
-                            except json.JSONDecodeError:
-                                pass
-                finally:
-                    rpc_q.put(None)
-
-            def _drain_err() -> None:
-                assert proc.stderr is not None
-                try:
-                    for _ in proc.stderr:
-                        pass
-                except Exception:
-                    pass
-
-            threading.Thread(target=_read_out, daemon=True).start()
-            threading.Thread(target=_drain_err, daemon=True).start()
-            deadline = time.monotonic() + timeout_sec
-            seq = 0
-
-            def _call(method: str, params: dict[str, Any]) -> dict[str, Any]:
-                nonlocal seq
-                assert proc.stdin is not None
-                seq += 1
-                rid = seq
-                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        raise TimeoutError("AI Judge timed out")
-                    try:
-                        msg = rpc_q.get(timeout=min(1.0, rem))
-                    except queue.Empty:
-                        if proc.poll() is not None:
-                            raise RuntimeError(f"AI Judge process exited (code {proc.returncode})")
-                        continue
-                    if msg is None:
-                        raise RuntimeError("AI Judge stream closed unexpectedly")
-                    if msg.get("id") == rid:
-                        return msg
-
-            try:
-                _call(
-                    "initialize",
-                    {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "gembridge-ai-judge", "version": "0.13.0"},
-                    },
-                )
-                if proc.stdin is not None:
-                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
-                    proc.stdin.flush()
-                if custom_spec.get("init_tool"):
-                    _call("tools/call", {"name": custom_spec["init_tool"], "arguments": dict(custom_spec.get("init_args") or {})})
-                c_args = dict(custom_spec.get("fixed_args") or {})
-                c_args["new_chat"] = True
-                c_args[custom_spec["prompt_arg"]] = prompt_text
-                res_rpc = _call("tools/call", {"name": custom_spec["tool"], "arguments": c_args})
-                reply_raw, _ = _extract_mcp_tool_reply(res_rpc, reply_field=custom_spec["reply_field"])
-            finally:
-                for st_io in (proc.stdin, proc.stdout, proc.stderr):
-                    if st_io is not None:
-                        try:
-                            st_io.close()
-                        except OSError:
-                            pass
-                if proc.poll() is None:
-                    _kill_process_tree(proc.pid)
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
-        else:
-            # Read-only CLI Judge inside an empty isolated judge directory (cannot touch worktree!)
-            judge_cwd = worktree_ops.ensure_task_handoff_dir(home_dir, tid) / "_judge_ro"
-            judge_cwd.mkdir(parents=True, exist_ok=True)
-            if judge_eng == "codex":
-                raw_args = ["exec", "-C", str(judge_cwd), "-s", "read-only", "--ephemeral", "--color", "never", "-"]
-                stdin_txt: str | None = prompt_text
-            elif judge_eng == "claude-code":
-                raw_args = ["-p"]
-                stdin_txt = prompt_text
-            elif judge_eng == "gemini-cli":
-                raw_args = ["-p", "Review the Git diff provided on stdin and output ONLY the <<<REVIEW_JSON>>> block."]
-                stdin_txt = prompt_text
-            elif judge_eng == "antigravity":
-                raw_args = ["-p", "--mode", "plan", "--disable-slash-commands"]
-                stdin_txt = prompt_text
-            else:
-                jb = judge_cwd / "_review_brief.md"
-                jb.write_text(prompt_text, encoding="utf-8")
-                raw_args = ["run", "--archived", "--file", str(jb), "Output ONLY the <<<REVIEW_JSON>>> block."]
-                stdin_txt = None
-            argv = mcp_discovery.resolve_launch_argv(bin_path, raw_args, env=env)
-            cp = subprocess.run(
-                argv,
-                input=stdin_txt,
-                cwd=str(judge_cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                check=False,
-                creationflags=CREATE_NO_WINDOW if IS_WIN else 0,
-            )
-            reply_raw = (cp.stdout or "") + "\n" + (cp.stderr or "")
-            if cp.returncode != 0 and not _REVIEW_JSON_RE.search(reply_raw):
-                raise RuntimeError(f"Judge CLI ({judge_label}) exited with code {cp.returncode}: {self._redact(reply_raw[:300])}")
-
-        parsed_rev = parse_cross_review_reply(self._redact(reply_raw))
-        rev_record = {
-            **parsed_rev,
-            "reviewer": judge_eng,
-            "reviewer_label": judge_label,
-            "cross_checked": cross_ok,
-        }
-        saved = dag_mgr.save_ai_review(task_id=tid, review=rev_record)
         self._notify()
-        return saved
+
+        try:
+            prompt_text = build_cross_review_prompt(detail, diff_text=diff_text, lang=lang)
+            env = _build_runner_env()
+
+            if custom_spec is not None:
+                argv = mcp_discovery.resolve_launch_argv(custom_spec["command"], list(custom_spec.get("args") or []), env=env)
+                popen_kw: dict[str, Any] = {
+                    "cwd": custom_spec.get("cwd") or str(home_dir),
+                    "env": env,
+                    "stdin": subprocess.PIPE,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "bufsize": 1,
+                }
+                if IS_WIN:
+                    popen_kw["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+                else:
+                    popen_kw["start_new_session"] = True
+                proc = subprocess.Popen(argv, **popen_kw)
+                rpc_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+                def _read_out() -> None:
+                    assert proc.stdout is not None
+                    try:
+                        for ln in proc.stdout:
+                            s = ln.strip()
+                            if s.startswith("{"):
+                                try:
+                                    rpc_q.put(json.loads(s))
+                                except json.JSONDecodeError:
+                                    pass
+                    finally:
+                        rpc_q.put(None)
+
+                def _drain_err() -> None:
+                    assert proc.stderr is not None
+                    try:
+                        for _ in proc.stderr:
+                            pass
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_read_out, daemon=True).start()
+                threading.Thread(target=_drain_err, daemon=True).start()
+                deadline = time.monotonic() + timeout_sec
+                seq = 0
+
+                def _call(method: str, params: dict[str, Any]) -> dict[str, Any]:
+                    nonlocal seq
+                    assert proc.stdin is not None
+                    seq += 1
+                    rid = seq
+                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                    while True:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError("AI Judge timed out")
+                        try:
+                            msg = rpc_q.get(timeout=min(1.0, rem))
+                        except queue.Empty:
+                            if proc.poll() is not None:
+                                raise RuntimeError(f"AI Judge process exited (code {proc.returncode})")
+                            continue
+                        if msg is None:
+                            raise RuntimeError("AI Judge stream closed unexpectedly")
+                        if msg.get("id") == rid:
+                            return msg
+
+                try:
+                    _call(
+                        "initialize",
+                        {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "gembridge-ai-judge", "version": "0.13.1"},
+                        },
+                    )
+                    if proc.stdin is not None:
+                        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
+                        proc.stdin.flush()
+                    if custom_spec.get("init_tool"):
+                        _call("tools/call", {"name": custom_spec["init_tool"], "arguments": dict(custom_spec.get("init_args") or {})})
+                    c_args = dict(custom_spec.get("fixed_args") or {})
+                    c_args["new_chat"] = True
+                    c_args[custom_spec["prompt_arg"]] = prompt_text
+                    res_rpc = _call("tools/call", {"name": custom_spec["tool"], "arguments": c_args})
+                    reply_raw, _ = _extract_mcp_tool_reply(res_rpc, reply_field=custom_spec["reply_field"])
+                finally:
+                    for st_io in (proc.stdin, proc.stdout, proc.stderr):
+                        if st_io is not None:
+                            try:
+                                st_io.close()
+                            except OSError:
+                                pass
+                    if proc.poll() is None:
+                        _kill_process_tree(proc.pid)
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+            else:
+                # Read-only CLI Judge inside an empty isolated judge directory (cannot touch worktree!)
+                judge_cwd = worktree_ops.ensure_task_handoff_dir(home_dir, tid) / "_judge_ro"
+                judge_cwd.mkdir(parents=True, exist_ok=True)
+                if judge_eng == "codex":
+                    raw_args = ["exec", "-C", str(judge_cwd), "-s", "read-only", "--ephemeral", "--color", "never", "-"]
+                    stdin_txt: str | None = prompt_text
+                elif judge_eng == "claude-code":
+                    raw_args = ["-p"]
+                    stdin_txt = prompt_text
+                elif judge_eng == "gemini-cli":
+                    raw_args = ["-p", "Review the Git diff provided on stdin and output ONLY the <<<REVIEW_JSON>>> block."]
+                    stdin_txt = prompt_text
+                elif judge_eng == "antigravity":
+                    raw_args = ["-p", "--mode", "plan", "--disable-slash-commands"]
+                    stdin_txt = prompt_text
+                else:
+                    jb = judge_cwd / "_review_brief.md"
+                    jb.write_text(prompt_text, encoding="utf-8")
+                    raw_args = ["run", "--archived", "--file", str(jb), "Output ONLY the <<<REVIEW_JSON>>> block."]
+                    stdin_txt = None
+                argv = mcp_discovery.resolve_launch_argv(bin_path, raw_args, env=env)
+                cp = subprocess.run(
+                    argv,
+                    input=stdin_txt,
+                    cwd=str(judge_cwd),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    check=False,
+                    creationflags=CREATE_NO_WINDOW if IS_WIN else 0,
+                )
+                reply_raw = (cp.stdout or "") + "\n" + (cp.stderr or "")
+                if cp.returncode != 0 and not _REVIEW_JSON_RE.search(reply_raw):
+                    raise RuntimeError(f"Judge CLI ({judge_label}) exited with code {cp.returncode}: {self._redact(reply_raw[:300])}")
+
+            parsed_rev = parse_cross_review_reply(self._redact(reply_raw))
+            rev_record = {
+                **parsed_rev,
+                "reviewer": judge_eng,
+                "reviewer_label": judge_label,
+                "coder_engine": coder_engine,
+                "cross_checked": cross_ok,
+            }
+            saved = dag_mgr.save_ai_review(task_id=tid, review=rev_record)
+            self._notify()
+            return saved
+        finally:
+            if owns_judging_slot:
+                with self._lock:
+                    self._judging_ids.discard(tid)
+                    self._judging_meta.pop(tid, None)
+                self._notify()
 
 
 def get_or_create_collab_runner(ctx: Any) -> CollabAutoRunner:
